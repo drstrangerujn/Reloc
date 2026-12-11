@@ -38,15 +38,36 @@ public struct SessionConfiguration: Sendable {
     public var intervalSeconds: TimeInterval
     /// 0 means run continuously until stopped manually.
     public var durationSeconds: TimeInterval
+    public var fixQuality: NMEAFixQualityMode
+    public var targetAccuracyMeters: Double?
+    public var rotateAccessoryIdentity: Bool
+    public var jumpMotionCompensation: Bool
+    public var steppingEnabled: Bool
+    public var stepMaxHopMeters: Double
+    public var stepIntervalSeconds: TimeInterval
 
     public init(
         mode: SessionMode = .send,
         intervalSeconds: TimeInterval = 1.0,
-        durationSeconds: TimeInterval = 0
+        durationSeconds: TimeInterval = 0,
+        fixQuality: NMEAFixQualityMode = .dgps,
+        targetAccuracyMeters: Double? = nil,
+        rotateAccessoryIdentity: Bool = true,
+        jumpMotionCompensation: Bool = true,
+        steppingEnabled: Bool = false,
+        stepMaxHopMeters: Double = 25_000.0,
+        stepIntervalSeconds: TimeInterval = 1.5
     ) {
         self.mode = mode
-        self.intervalSeconds = max(1.0, intervalSeconds)
+        self.intervalSeconds = max(0.25, intervalSeconds)
         self.durationSeconds = max(0, durationSeconds)
+        self.fixQuality = fixQuality
+        self.targetAccuracyMeters = targetAccuracyMeters
+        self.rotateAccessoryIdentity = rotateAccessoryIdentity
+        self.jumpMotionCompensation = jumpMotionCompensation
+        self.steppingEnabled = steppingEnabled
+        self.stepMaxHopMeters = max(5_000.0, stepMaxHopMeters)
+        self.stepIntervalSeconds = max(0.5, stepIntervalSeconds)
     }
 }
 
@@ -611,6 +632,12 @@ public final class AccessoryLocationSession {
             var lastSent: [UInt16: TimeInterval] = [:]
             var minIntervals: [UInt16: TimeInterval] = [:]
             var sawLocationStopped = false
+            let identityProfile: AccessoryIdentityProfile = configuration.rotateAccessoryIdentity ? .rotated() : .standard
+            var lastEmittedLocation: TargetLocation?
+            var steppingOrigin: TargetLocation?
+            var steppingStartUptime: TimeInterval?
+            var steppingTotalHops: Int = 0
+            var steppingCompleted: Bool = false
 
             while !isCancelled() {
                 if let reconnectReason = consumeReconnectReason() {
@@ -685,8 +712,12 @@ public final class AccessoryLocationSession {
 
                     switch message.identifier {
                     case 0x1D00: // StartIdentification
-                        let idMsg = try NMEAGenerator.identificationMessage()
+                        let idMsg = try NMEAGenerator.identificationMessage(profile: identityProfile)
                         try link.send(idMsg)
+                        emitEvent("identification_sent", details: [
+                            "name": identityProfile.name,
+                            "serial": identityProfile.serialNumber,
+                        ])
 
                     case 0x1D02: // IdentificationAccepted
                         snapshot.identified = true
@@ -779,6 +810,12 @@ public final class AccessoryLocationSession {
                     stateLock.unlock()
 
                     if shouldResetKalman {
+                        if let prev = lastEmittedLocation {
+                            steppingOrigin = prev
+                        }
+                        steppingStartUptime = nil
+                        steppingTotalHops = 0
+                        steppingCompleted = false
                         lastSent.removeAll()
                         let voidMap = NMEAGenerator.voidLocationSentences()
                         let voidOutgoing = activeSentences.sorted().compactMap { voidMap[$0] }
@@ -837,10 +874,86 @@ public final class AccessoryLocationSession {
                             }
                         }
 
+                        if configuration.steppingEnabled,
+                           trajectoryDriver == nil,
+                           joystickDriver == nil,
+                           !steppingCompleted {
+                            stateLock.lock()
+                            let originCandidate = steppingOrigin ?? fallbackRealLocation
+                            stateLock.unlock()
+                            if let origin = originCandidate {
+                                let d = NMEAGenerator.greatCircleDistanceMeters(
+                                    lat1: origin.latitude,
+                                    lon1: origin.longitude,
+                                    lat2: target.latitude,
+                                    lon2: target.longitude
+                                )
+                                if d > 15_000.0 && d <= 120_000.0 {
+                                    if steppingStartUptime == nil {
+                                        let hops = max(2, Int(ceil(d / max(5_000.0, configuration.stepMaxHopMeters))))
+                                        steppingOrigin = origin
+                                        steppingStartUptime = tickNow
+                                        steppingTotalHops = hops
+                                        emitEvent("stepping_started", details: [
+                                            "distance_m": Int(d.rounded()),
+                                            "hops": hops,
+                                            "interval_s": configuration.stepIntervalSeconds,
+                                        ])
+                                    }
+                                    if let startUp = steppingStartUptime, steppingTotalHops > 0 {
+                                        let elapsed = max(0.0, tickNow - startUp)
+                                        let stepIdx = Int(floor(elapsed / configuration.stepIntervalSeconds)) + 1
+                                        if stepIdx >= steppingTotalHops {
+                                            steppingCompleted = true
+                                            emitEvent("stepping_completed", details: ["hops": steppingTotalHops])
+                                        } else {
+                                            let fraction = Double(stepIdx) / Double(steppingTotalHops)
+                                            target = NMEAGenerator.interpolateGreatCircle(
+                                                from: origin,
+                                                to: target,
+                                                fraction: fraction
+                                            )
+                                        }
+                                    }
+                                } else {
+                                    steppingCompleted = true
+                                }
+                            } else {
+                                steppingCompleted = true
+                            }
+                        }
+
+                        var didCompensateJump = false
+                        var compensatedJumpDistM = 0.0
+                        var compensatedBearingDeg = 0.0
+                        if configuration.jumpMotionCompensation,
+                           let prev = lastEmittedLocation {
+                            let jumpDist = NMEAGenerator.greatCircleDistanceMeters(
+                                lat1: prev.latitude,
+                                lon1: prev.longitude,
+                                lat2: target.latitude,
+                                lon2: target.longitude
+                            )
+                            if jumpDist >= 100.0 && target.speedKnots < 485.96 {
+                                let bearing = NMEAGenerator.initialBearingDegrees(
+                                    lat1: prev.latitude,
+                                    lon1: prev.longitude,
+                                    lat2: target.latitude,
+                                    lon2: target.longitude
+                                )
+                                target.speedKnots = 485.96
+                                target.courseDegrees = bearing
+                                didCompensateJump = true
+                                compensatedJumpDistM = jumpDist
+                                compensatedBearingDeg = bearing
+                            }
+                        }
+
                         var frame = telemetrySynthesizer.synthesize(
                             for: target,
                             confirmed: confirmed,
-                            microJitterEnabled: jitter
+                            microJitterEnabled: jitter,
+                            targetAccuracyMeters: configuration.targetAccuracyMeters
                         )
 
                         stateLock.lock()
@@ -855,13 +968,23 @@ public final class AccessoryLocationSession {
                         let sentenceMap = try NMEAGenerator.locationSentences(
                             for: frame.location,
                             hdop: frame.hdop,
-                            fixQuality: 2,
+                            fixQuality: configuration.fixQuality.rawValue,
                             satellites: frame.satellites,
-                            geoidSeparation: frame.geoidSeparation
+                            geoidSeparation: frame.geoidSeparation,
+                            omitStationaryCourse: true
                         )
                         let outgoing = due.compactMap { sentenceMap[$0] }
                         let locMsg = try NMEAGenerator.locationMessage(sentences: outgoing)
                         try link.send(locMsg)
+
+                        lastEmittedLocation = frame.location
+                        if didCompensateJump {
+                            emitEvent("jump_motion_compensated", details: [
+                                "distance_m": Int(compensatedJumpDistM.rounded()),
+                                "speed_kt": 485.96,
+                                "course_deg": Int(compensatedBearingDeg.rounded()),
+                            ])
+                        }
 
                         for id in due {
                             lastSent[id] = tickNow

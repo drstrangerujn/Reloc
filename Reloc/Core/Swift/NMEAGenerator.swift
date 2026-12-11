@@ -23,6 +23,56 @@ public struct TargetLocation: Equatable, Sendable {
     }
 }
 
+public enum NMEAFixQualityMode: Int, CaseIterable, Codable, Identifiable, Sendable {
+    case sps = 1
+    case dgps = 2
+
+    public var id: Int { rawValue }
+
+    public var title: String {
+        switch self {
+        case .sps: return L10n.tr("nmea.quality.sps")
+        case .dgps: return L10n.tr("nmea.quality.dgps")
+        }
+    }
+}
+
+public struct AccessoryIdentityProfile: Equatable, Sendable {
+    public var name: String
+    public var model: String
+    public var manufacturer: String
+    public var serialNumber: String
+    public var firmwareVersion: String
+    public var hardwareVersion: String
+
+    public static let standard = AccessoryIdentityProfile(
+        name: "Accessory Location Lab",
+        model: "AL-1",
+        manufacturer: "Local Research",
+        serialNumber: "AL-LOCAL-001",
+        firmwareVersion: "0.1",
+        hardwareVersion: "1"
+    )
+
+    public static func rotated() -> AccessoryIdentityProfile {
+        var bytes = [UInt8](repeating: 0, count: 6)
+        for idx in bytes.indices {
+            bytes[idx] = UInt8.random(in: 0...255)
+        }
+        let hex = bytes.map { String(format: "%02X", $0) }.joined()
+        let serial = "RL" + hex
+        let suffix = String(serial.suffix(4))
+        return AccessoryIdentityProfile(
+            name: "Reloc GPS \(suffix)",
+            model: "Loc1,1",
+            manufacturer: "Reloc Pro",
+            serialNumber: serial,
+            firmwareVersion: "2.0.0",
+            hardwareVersion: "1.0"
+        )
+    }
+}
+
 public enum NMEAGeneratorError: LocalizedError {
     case coordinateOutOfRange(Double)
     case encodingFailed(String)
@@ -123,6 +173,58 @@ public enum NMEAGenerator {
         return top * (1.0 - ty) + bot * ty
     }
 
+    /// Great-circle Haversine distance in meters.
+    public static func greatCircleDistanceMeters(lat1: Double, lon1: Double, lat2: Double, lon2: Double) -> Double {
+        let r = 6_371_000.0
+        let p1 = lat1 * .pi / 180.0
+        let p2 = lat2 * .pi / 180.0
+        let dp = (lat2 - lat1) * .pi / 180.0
+        let dl = (lon2 - lon1) * .pi / 180.0
+        let a = sin(dp * 0.5) * sin(dp * 0.5) + cos(p1) * cos(p2) * sin(dl * 0.5) * sin(dl * 0.5)
+        return 2.0 * r * atan2(sqrt(a), sqrt(max(0.0, 1.0 - a)))
+    }
+
+    /// Initial great-circle bearing in degrees [0, 360) from coordinate 1 to coordinate 2.
+    public static func initialBearingDegrees(lat1: Double, lon1: Double, lat2: Double, lon2: Double) -> Double {
+        let p1 = lat1 * .pi / 180.0
+        let p2 = lat2 * .pi / 180.0
+        let dl = (lon2 - lon1) * .pi / 180.0
+        let y = sin(dl) * cos(p2)
+        let x = cos(p1) * sin(p2) - sin(p1) * cos(p2) * cos(dl)
+        let deg = atan2(y, x) * 180.0 / .pi
+        return ((deg.truncatingRemainder(dividingBy: 360.0)) + 360.0).truncatingRemainder(dividingBy: 360.0)
+    }
+
+    /// Spherical linear interpolation along the great circle between two points (`fraction` in 0...1).
+    public static func interpolateGreatCircle(
+        from a: TargetLocation,
+        to b: TargetLocation,
+        fraction rawFraction: Double
+    ) -> TargetLocation {
+        let f = min(1.0, max(0.0, rawFraction))
+        if f <= 0.0 { return a }
+        if f >= 1.0 { return b }
+        let lat1 = a.latitude * .pi / 180.0
+        let lon1 = a.longitude * .pi / 180.0
+        let lat2 = b.latitude * .pi / 180.0
+        let lon2 = b.longitude * .pi / 180.0
+        let d = 2.0 * asin(sqrt(
+            pow(sin((lat2 - lat1) * 0.5), 2)
+                + cos(lat1) * cos(lat2) * pow(sin((lon2 - lon1) * 0.5), 2)
+        ))
+        guard d > 1e-9 else { return b }
+        let sinD = sin(d)
+        let w1 = sin((1.0 - f) * d) / sinD
+        let w2 = sin(f * d) / sinD
+        let x = w1 * cos(lat1) * cos(lon1) + w2 * cos(lat2) * cos(lon2)
+        let y = w1 * cos(lat1) * sin(lon1) + w2 * cos(lat2) * sin(lon2)
+        let z = w1 * sin(lat1) + w2 * sin(lat2)
+        let lat = atan2(z, sqrt(x * x + y * y)) * 180.0 / .pi
+        let lon = atan2(y, x) * 180.0 / .pi
+        let alt = a.altitude + (b.altitude - a.altitude) * f
+        return TargetLocation(latitude: lat, longitude: lon, altitude: alt)
+    }
+
     /// Generates NMEA sentences keyed by iAP2 location sentence ID: 1 = GPGGA, 2 = GPRMC.
     public static func locationSentences(
         for location: TargetLocation,
@@ -130,7 +232,8 @@ public enum NMEAGenerator {
         hdop: Double = 0.5,
         fixQuality: Int = 2,
         satellites: Int = 12,
-        geoidSeparation: Double = 0.0
+        geoidSeparation: Double = 0.0,
+        omitStationaryCourse: Bool = true
     ) throws -> [UInt16: String] {
         let (lat, north) = try formatCoordinate(location.latitude, isLatitude: true)
         let (lon, east) = try formatCoordinate(location.longitude, isLatitude: false)
@@ -147,15 +250,21 @@ public enum NMEAGenerator {
         let rawGeoid = geoidSeparation.isFinite ? min(150.0, max(-150.0, geoidSeparation)) : 0.0
         let cleanGeoid = abs(rawGeoid) < 0.05 ? 0.0 : rawGeoid
         let geoidStr = String(format: "%.1f", cleanGeoid)
-        let speedStr = String(format: "%.1f", max(0.0, location.speedKnots.isFinite ? location.speedKnots : 0.0))
-        var courseNorm = location.courseDegrees.isFinite
-            ? ((location.courseDegrees.truncatingRemainder(dividingBy: 360.0)) + 360.0)
-                .truncatingRemainder(dividingBy: 360.0)
-            : 0.0
-        if courseNorm >= 359.95 {
-            courseNorm = 0.0
+        let safeSpeedKnots = max(0.0, location.speedKnots.isFinite ? location.speedKnots : 0.0)
+        let speedStr = String(format: "%.1f", safeSpeedKnots)
+        let courseStr: String
+        if omitStationaryCourse && safeSpeedKnots <= 0.01 {
+            courseStr = ""
+        } else {
+            var courseNorm = location.courseDegrees.isFinite
+                ? ((location.courseDegrees.truncatingRemainder(dividingBy: 360.0)) + 360.0)
+                    .truncatingRemainder(dividingBy: 360.0)
+                : 0.0
+            if courseNorm >= 359.95 {
+                courseNorm = 0.0
+            }
+            courseStr = String(format: "%.1f", courseNorm)
         }
-        let courseStr = String(format: "%.1f", courseNorm)
         let rmcStatus = safeQuality == 0 ? "V" : "A"
         let rmcMode = safeQuality == 0 ? "N" : (safeQuality == 2 ? "D" : "A")
 
@@ -239,6 +348,17 @@ public enum NMEAGenerator {
 
         return RLIAP2Message(identifier: 0x1D01, body: body)
     }
+
+    public static func identificationMessage(profile: AccessoryIdentityProfile) throws -> RLIAP2Message {
+        try identificationMessage(
+            name: profile.name,
+            model: profile.model,
+            manufacturer: profile.manufacturer,
+            serialNumber: profile.serialNumber,
+            firmwareVersion: profile.firmwareVersion,
+            hardwareVersion: profile.hardwareVersion
+        )
+    }
 }
 
 /// Maintains realistic slowly-varying NMEA-0183 telemetry (satellite count, HDOP,
@@ -280,7 +400,8 @@ public struct NMEATelemetrySynthesizer: Sendable {
     public mutating func synthesize(
         for rawLocation: TargetLocation,
         confirmed: Bool,
-        microJitterEnabled: Bool
+        microJitterEnabled: Bool,
+        targetAccuracyMeters: Double? = nil
     ) -> Frame {
         var loc = rawLocation
 
@@ -300,10 +421,13 @@ public struct NMEATelemetrySynthesizer: Sendable {
         }
         let geoidSeparation = baseGeoid + (confirmed ? geoidJitterMeters : 0.0)
 
-        // 2. Satellites & HDOP: keep high-confidence values during acquisition, then smooth random walk.
+        // 2. Satellites & HDOP: honor explicit target accuracy when configured, otherwise smooth walk.
         let effectiveSatellites: Int
         let effectiveHdop: Double
-        if confirmed {
+        if let targetAcc = targetAccuracyMeters, targetAcc.isFinite, targetAcc > 0.0 {
+            effectiveSatellites = max(10, satellites)
+            effectiveHdop = min(50.0, max(0.5, ((targetAcc / 5.0) * 10.0).rounded() / 10.0))
+        } else if confirmed {
             ticksUntilSatelliteStep -= 1
             if ticksUntilSatelliteStep <= 0 {
                 let delta: Int

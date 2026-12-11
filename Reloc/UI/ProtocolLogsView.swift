@@ -8,6 +8,8 @@ struct ProtocolLogsView: View {
     @State private var categoryFilter: LogCategory = .all
     @State private var copiedBanner = false
     @State private var scrollTask: Task<Void, Never>?
+    @State private var sharedDiagItem: SharedFileItem?
+    @State private var diagExportError: String?
 
     enum LogCategory: String, CaseIterable, Identifiable {
         case all
@@ -70,7 +72,29 @@ struct ProtocolLogsView: View {
                 telemetryDashboard
                     .padding(.horizontal, 14)
                     .padding(.top, 10)
-                    .padding(.bottom, 10)
+                    .padding(.bottom, 6)
+
+                EnvironmentRadarDiagnosticCard(
+                    monitor: viewModel.environmentMonitor,
+                    surgeClient: viewModel.surgeClient,
+                    distanceMeters: viewModel.distanceFromRealLocationMeters,
+                    surgeConfiguration: viewModel.surgeConfiguration,
+                    onRefresh: {
+                        viewModel.environmentMonitor.refreshNow()
+                        Task { _ = await viewModel.surgeClient.refreshStatus() }
+                    },
+                    onPurge: {
+                        viewModel.purgeSurgeLocationStateNow()
+                    }
+                )
+                .padding(14)
+                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.8)
+                )
+                .padding(.horizontal, 14)
+                .padding(.bottom, 10)
 
                 HStack(spacing: 8) {
                     ForEach(LogCategory.allCases) { cat in
@@ -174,6 +198,19 @@ struct ProtocolLogsView: View {
             .toolbar {
                 ToolbarItemGroup(placement: .navigationBarTrailing) {
                     Button {
+                        RelocTheme.hapticLight()
+                        do {
+                            let url = try viewModel.exportDiagnosticBundle()
+                            sharedDiagItem = SharedFileItem(url: url)
+                        } catch {
+                            diagExportError = error.localizedDescription
+                        }
+                    } label: {
+                        Image(systemName: "square.and.arrow.up")
+                    }
+                    .accessibilityLabel(L10n.tr("logs.diagnostics.export"))
+
+                    Button {
                         UIPasteboard.general.string = viewModel.exportedLogsText()
                         RelocTheme.hapticLight()
                         copiedBanner = true
@@ -192,6 +229,17 @@ struct ProtocolLogsView: View {
                     }
                     .disabled(viewModel.events.isEmpty)
                 }
+            }
+            .sheet(item: $sharedDiagItem) { item in
+                ActivityShareSheet(url: item.url)
+            }
+            .alert(L10n.tr("common.alert.title"), isPresented: Binding(
+                get: { diagExportError != nil },
+                set: { if !$0 { diagExportError = nil } }
+            )) {
+                Button(L10n.tr("common.ok"), role: .cancel) { diagExportError = nil }
+            } message: {
+                Text(diagExportError ?? "")
             }
         }
     }

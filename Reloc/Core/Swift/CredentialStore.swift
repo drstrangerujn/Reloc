@@ -78,6 +78,8 @@ public enum RefreshCountdownPreset: Int, CaseIterable, Codable, Identifiable, Se
     case sec7 = 7
     case sec15 = 15
     case sec30 = 30
+    case sec45 = 45
+    case sec60 = 60
 
     public var id: Int { rawValue }
 
@@ -87,6 +89,8 @@ public enum RefreshCountdownPreset: Int, CaseIterable, Codable, Identifiable, Se
         case .sec7: return L10n.format("settings.refresh_countdown.seconds", 7)
         case .sec15: return L10n.format("settings.refresh_countdown.seconds", 15)
         case .sec30: return L10n.format("settings.refresh_countdown.seconds", 30)
+        case .sec45: return L10n.format("settings.refresh_countdown.seconds", 45)
+        case .sec60: return L10n.format("settings.refresh_countdown.seconds", 60)
         }
     }
 
@@ -94,8 +98,36 @@ public enum RefreshCountdownPreset: Int, CaseIterable, Codable, Identifiable, Se
         switch self {
         case .auto:
             return isDistant ? 18 : 7
-        case .sec7, .sec15, .sec30:
+        case .sec7, .sec15, .sec30, .sec45, .sec60:
             return rawValue
+        }
+    }
+}
+
+public enum ProxyRuleTier: String, CaseIterable, Identifiable, Sendable {
+    case pro
+    case ultra
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .pro: return L10n.tr("rules.tier.pro")
+        case .ultra: return L10n.tr("rules.tier.ultra")
+        }
+    }
+
+    public var subtitle: String {
+        switch self {
+        case .pro: return L10n.tr("rules.tier.pro.desc")
+        case .ultra: return L10n.tr("rules.tier.ultra.desc")
+        }
+    }
+
+    public var moduleFilenameSuffix: String {
+        switch self {
+        case .pro: return "Pro"
+        case .ultra: return "Ultra"
         }
     }
 }
@@ -126,47 +158,94 @@ public enum ProxyRuleFormat: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
-    /// Generates safe anti-snapback rules blocking only `gs-loc.apple.com` and `gs-loc-cn.apple.com`
-    /// while preserving `ls.apple.com` so MapKit, search, and road routing remain intact.
     public var content: String {
+        content(tier: .pro)
+    }
+
+    /// Generates Pro (preserves Apple Maps) or Ultra (blocks all ls.apple.com) anti-snapback rules.
+    public func content(tier: ProxyRuleTier) -> String {
+        let proRules = [
+            "DOMAIN,gs-loc.apple.com,REJECT",
+            "DOMAIN,gs-loc-cn.apple.com,REJECT",
+            "DOMAIN-SUFFIX,gs-loc.ls-apple.com.akadns.net,REJECT",
+            "DOMAIN-SUFFIX,gs-loc-cn.ls-apple.com.akadns.net,REJECT",
+            "DOMAIN,gsp10-ssl.ls.apple.com,REJECT",
+            "DOMAIN,gsp10-ssl-cn.ls.apple.com,REJECT",
+            "DOMAIN,gsp10-ssl.apple.com,REJECT",
+            "DOMAIN,iphone-ld.apple.com,REJECT",
+            "DOMAIN-WILDCARD,cl?.apple.com,REJECT",
+            "DOMAIN-WILDCARD,cl?-cn.apple.com,REJECT",
+        ]
+        let ultraExtra = [
+            "DOMAIN,gsp-ssl.ls.apple.com,REJECT",
+            "DOMAIN-SUFFIX,ls.apple.com,REJECT",
+        ]
+        let activeRules = tier == .ultra ? (proRules + ultraExtra) : proRules
+        let ruleBlock = activeRules.joined(separator: "\n")
+
         switch self {
-        case .surge, .shadowrocket:
+        case .surge:
+            let name = tier == .ultra ? "Reloc Anti-Snapback Ultra" : "Reloc Anti-Snapback Pro"
+            let desc = tier == .ultra
+                ? "Ultra mode: adds gsp-ssl.ls.apple.com & ls.apple.com with include-all-networks = true (disables Apple Maps tiles; use OSM/Esri inside Reloc)."
+                : "Pro mode: blocks gs-loc / gsp10-ssl / iphone-ld / cl?(-cn) LASD with include-all-networks = true while preserving Apple Maps."
             return """
-            #!name=Reloc Anti-Snapback
-            #!desc=Block Apple Wi-Fi/Cell location verification domains (gs-loc) to stabilize long-distance virtual GPS without breaking Apple Maps.
+            #!name=\(name)
+            #!desc=\(desc)
+            #!system=ios
+
+            [General]
+            include-all-networks = true
 
             [Rule]
-            DOMAIN,gs-loc.apple.com,REJECT
-            DOMAIN,gs-loc-cn.apple.com,REJECT
+            \(ruleBlock)
             """
-        case .loon:
+        case .shadowrocket, .loon:
+            let name = tier == .ultra ? "Reloc Anti-Snapback Ultra" : "Reloc Anti-Snapback Pro"
             return """
-            #!name=Reloc Anti-Snapback
-            #!desc=Block Apple Wi-Fi/Cell location verification domains (gs-loc) to stabilize long-distance virtual GPS without breaking Apple Maps.
+            #!name=\(name)
+            #!desc=Block Apple Wi-Fi/Cell location verification domains & offline LASD (\(tier.moduleFilenameSuffix)).
 
             [Rule]
-            DOMAIN,gs-loc.apple.com,REJECT
-            DOMAIN,gs-loc-cn.apple.com,REJECT
+            \(ruleBlock)
             """
         case .clash:
+            let clashLines = activeRules.map { line -> String in
+                let parts = line.split(separator: ",").map(String.init)
+                if parts.count == 3 {
+                    if parts[0] == "DOMAIN-WILDCARD" {
+                        return "- DOMAIN-SUFFIX,\(parts[1].replacingOccurrences(of: "cl?.", with: "")),REJECT"
+                    }
+                    return "- \(parts[0]),\(parts[1]),\(parts[2])"
+                }
+                return "- \(line)"
+            }.joined(separator: "\n")
+            let qxLines = activeRules.compactMap { line -> String? in
+                let parts = line.split(separator: ",").map(String.init)
+                guard parts.count == 3 else { return nil }
+                switch parts[0] {
+                case "DOMAIN": return "host, \(parts[1]), reject"
+                case "DOMAIN-SUFFIX": return "host-suffix, \(parts[1]), reject"
+                case "DOMAIN-WILDCARD": return "host-wildcard, \(parts[1]), reject"
+                default: return nil
+                }
+            }.joined(separator: "\n")
             return """
-            # Reloc Anti-Snapback (Safe Subset - preserves Apple Maps)
+            # Reloc Anti-Snapback \(tier.moduleFilenameSuffix)
             # Clash / Stash / Mihomo:
-            - DOMAIN,gs-loc.apple.com,REJECT
-            - DOMAIN,gs-loc-cn.apple.com,REJECT
+            \(clashLines)
 
             # Quantumult X:
-            host, gs-loc.apple.com, reject
-            host, gs-loc-cn.apple.com, reject
+            \(qxLines)
             """
         }
     }
 
-    public func writeTemporaryFile() throws -> URL {
+    public func writeTemporaryFile(tier: ProxyRuleTier = .pro) throws -> URL {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("RelocProxyRules", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let url = dir.appendingPathComponent("Reloc_AntiSnapback.\(fileExtension)")
-        try Data(content.utf8).write(to: url, options: .atomic)
+        let url = dir.appendingPathComponent("Reloc_AntiSnapback_\(tier.moduleFilenameSuffix).\(fileExtension)")
+        try Data(content(tier: tier).utf8).write(to: url, options: .atomic)
         return url
     }
 }
@@ -318,14 +397,22 @@ public final class CredentialStore {
         static let lastLatitude = "reloc.lastLat"
         static let lastLongitude = "reloc.lastLon"
         static let lastAltitude = "reloc.lastAlt"
+        static let surgeConfiguration = "reloc.pro.surgeConfig"
+        static let nmeaFixQuality = "reloc.pro.nmeaFixQuality"
+        static let nmeaRotateIdentity = "reloc.pro.nmeaRotateIdentity"
+        static let nmeaJumpMotionCompensation = "reloc.pro.nmeaJumpCompensation"
+        static let nmeaTargetAccuracyMeters = "reloc.pro.nmeaTargetAccuracy"
+        static let pointStaticOffsetRadiusMeters = "reloc.pro.pointOffsetRadius"
+        static let nmeaSteppingEnabled = "reloc.pro.nmeaStepping"
+        static let backgroundAlertEnabled = "reloc.pro.bgAlert"
     }
 
     public var intervalSeconds: Double {
         get {
             let v = defaults.double(forKey: Keys.interval)
-            return v >= 1.0 ? v : 1.0
+            return v >= 0.25 ? v : 1.0
         }
-        set { defaults.set(max(1.0, newValue), forKey: Keys.interval) }
+        set { defaults.set(max(0.25, newValue), forKey: Keys.interval) }
     }
 
     public var durationSeconds: Double {
@@ -624,6 +711,78 @@ public final class CredentialStore {
             return nil
         }
         return try? RLMFiSigner(certificateData: certData, privateKeyData: keyData)
+    }
+
+    // MARK: - Reloc Pro Enhancements
+
+    public var surgeConfiguration: SurgeConfiguration {
+        get {
+            guard let data = defaults.data(forKey: Keys.surgeConfiguration),
+                  let decoded = try? JSONDecoder().decode(SurgeConfiguration.self, from: data) else {
+                return .defaultConfiguration
+            }
+            return decoded
+        }
+        set {
+            if let encoded = try? JSONEncoder().encode(newValue) {
+                defaults.set(encoded, forKey: Keys.surgeConfiguration)
+            }
+        }
+    }
+
+    public var nmeaFixQuality: NMEAFixQualityMode {
+        get {
+            let raw = defaults.integer(forKey: Keys.nmeaFixQuality)
+            return NMEAFixQualityMode(rawValue: raw) ?? .dgps
+        }
+        set { defaults.set(newValue.rawValue, forKey: Keys.nmeaFixQuality) }
+    }
+
+    public var nmeaRotateIdentity: Bool {
+        get {
+            if defaults.object(forKey: Keys.nmeaRotateIdentity) == nil { return true }
+            return defaults.bool(forKey: Keys.nmeaRotateIdentity)
+        }
+        set { defaults.set(newValue, forKey: Keys.nmeaRotateIdentity) }
+    }
+
+    public var nmeaJumpMotionCompensation: Bool {
+        get {
+            if defaults.object(forKey: Keys.nmeaJumpMotionCompensation) == nil { return true }
+            return defaults.bool(forKey: Keys.nmeaJumpMotionCompensation)
+        }
+        set { defaults.set(newValue, forKey: Keys.nmeaJumpMotionCompensation) }
+    }
+
+    public var nmeaTargetAccuracyMeters: Double {
+        get {
+            guard defaults.object(forKey: Keys.nmeaTargetAccuracyMeters) != nil else { return 0.0 }
+            let val = defaults.double(forKey: Keys.nmeaTargetAccuracyMeters)
+            return val >= 0.0 ? min(100.0, val) : 0.0
+        }
+        set { defaults.set(max(0.0, min(100.0, newValue)), forKey: Keys.nmeaTargetAccuracyMeters) }
+    }
+
+    public var pointStaticOffsetRadiusMeters: Double {
+        get {
+            guard defaults.object(forKey: Keys.pointStaticOffsetRadiusMeters) != nil else { return 0.0 }
+            let val = defaults.double(forKey: Keys.pointStaticOffsetRadiusMeters)
+            return max(0.0, min(50.0, val))
+        }
+        set { defaults.set(max(0.0, min(50.0, newValue)), forKey: Keys.pointStaticOffsetRadiusMeters) }
+    }
+
+    public var nmeaSteppingEnabled: Bool {
+        get { defaults.bool(forKey: Keys.nmeaSteppingEnabled) }
+        set { defaults.set(newValue, forKey: Keys.nmeaSteppingEnabled) }
+    }
+
+    public var backgroundAlertEnabled: Bool {
+        get {
+            if defaults.object(forKey: Keys.backgroundAlertEnabled) == nil { return true }
+            return defaults.bool(forKey: Keys.backgroundAlertEnabled)
+        }
+        set { defaults.set(newValue, forKey: Keys.backgroundAlertEnabled) }
     }
 }
 

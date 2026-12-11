@@ -4,10 +4,15 @@ import UIKit
 /// Sheet presenting safe anti-snapback proxy rules (gs-loc only, preserving Apple Maps) for Surge / Shadowrocket / Loon / Clash.
 struct AntiSnapbackRulesSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
+    @State private var selectedTier: ProxyRuleTier = .pro
     @State private var selectedFormat: ProxyRuleFormat = .surge
     @State private var copiedToast = false
     @State private var sharedFileItem: SharedFileItem?
     @State private var exportError: String?
+
+    private static let surgeProInstallURL = URL(string: "surge:///install-module?url=https%3A%2F%2Fraw.githubusercontent.com%2Fdrstrangerujn%2Fproxy-rules%2Fmain%2Fmodules%2FReloc_AntiSnapback_Pro.sgmodule")!
+    private static let surgeUltraInstallURL = URL(string: "surge:///install-module?url=https%3A%2F%2Fraw.githubusercontent.com%2Fdrstrangerujn%2Fproxy-rules%2Fmain%2Fmodules%2FReloc_AntiSnapback_Ultra.sgmodule")!
 
     var body: some View {
         NavigationStack {
@@ -26,14 +31,73 @@ struct AntiSnapbackRulesSheet: View {
                     .padding(.vertical, 2)
                 }
 
+                Section {
+                    Button {
+                        RelocTheme.hapticMedium()
+                        openURL(Self.surgeProInstallURL)
+                    } label: {
+                        HStack {
+                            Label {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(L10n.tr("proxy_rules.one_tap.pro"))
+                                        .foregroundStyle(.primary)
+                                    Text(L10n.tr("rules.tier.pro.desc"))
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                            } icon: {
+                                SettingsIconBadge(systemName: "arrow.down.circle.fill", color: RelocTheme.emerald)
+                            }
+                            Spacer()
+                            Image(systemName: "arrow.up.forward.app")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+
+                    Button {
+                        RelocTheme.hapticMedium()
+                        openURL(Self.surgeUltraInstallURL)
+                    } label: {
+                        HStack {
+                            Label {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(L10n.tr("proxy_rules.one_tap.ultra"))
+                                        .foregroundStyle(.primary)
+                                    Text(L10n.tr("rules.tier.ultra.desc"))
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                            } icon: {
+                                SettingsIconBadge(systemName: "bolt.shield.fill", color: RelocTheme.amber)
+                            }
+                            Spacer()
+                            Image(systemName: "arrow.up.forward.app")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                } header: {
+                    Text(L10n.tr("proxy_rules.one_tap.header"))
+                } footer: {
+                    Text(L10n.tr("proxy_rules.one_tap.footer"))
+                }
+
                 Section(L10n.tr("proxy_rules.format.header")) {
+                    Picker(L10n.tr("proxy_rules.tier.label"), selection: $selectedTier) {
+                        ForEach(ProxyRuleTier.allCases) { tier in
+                            Text(tier.title).tag(tier)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+
                     Picker(L10n.tr("proxy_rules.format.label"), selection: $selectedFormat) {
                         ForEach(ProxyRuleFormat.allCases) { format in
                             Text(format.title).tag(format)
                         }
                     }
 
-                    Text(selectedFormat.content)
+                    Text(selectedFormat.content(tier: selectedTier))
                         .font(.system(.caption, design: .monospaced))
                         .foregroundStyle(.primary)
                         .textSelection(.enabled)
@@ -44,7 +108,7 @@ struct AntiSnapbackRulesSheet: View {
 
                 Section {
                     Button {
-                        UIPasteboard.general.string = selectedFormat.content
+                        UIPasteboard.general.string = selectedFormat.content(tier: selectedTier)
                         RelocTheme.hapticSuccess()
                         copiedToast = true
                         DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
@@ -68,7 +132,7 @@ struct AntiSnapbackRulesSheet: View {
                     Button {
                         RelocTheme.hapticLight()
                         do {
-                            let url = try selectedFormat.writeTemporaryFile()
+                            let url = try selectedFormat.writeTemporaryFile(tier: selectedTier)
                             sharedFileItem = SharedFileItem(url: url)
                         } catch {
                             exportError = error.localizedDescription

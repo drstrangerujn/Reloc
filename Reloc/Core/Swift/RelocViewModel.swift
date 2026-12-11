@@ -20,6 +20,9 @@ public final class RelocViewModel: ObservableObject {
 
     public let store = CredentialStore()
     public let coreLocation = LiveCoreLocationMonitor()
+    public let environmentMonitor = EnvironmentConflictMonitor()
+    public let surgeClient: SurgeControllerClient
+    private let alertManager = BackgroundAlertManager.shared
     private let keepAlive = BackgroundKeepAlive()
     private let geocoder = CLGeocoder()
     private var cancellables = Set<AnyCancellable>()
@@ -27,7 +30,47 @@ public final class RelocViewModel: ObservableObject {
     @Published public var selectedTab: Int = 0
 
     @Published public var intervalSeconds: Double {
-        didSet { store.intervalSeconds = intervalSeconds }
+        didSet {
+            let clamped = max(0.25, min(10.0, intervalSeconds))
+            if clamped != intervalSeconds {
+                intervalSeconds = clamped
+                return
+            }
+            store.intervalSeconds = clamped
+        }
+    }
+
+    @Published public var surgeConfiguration: SurgeConfiguration {
+        didSet {
+            store.surgeConfiguration = surgeConfiguration
+            surgeClient.updateConfiguration(surgeConfiguration)
+        }
+    }
+    @Published public var nmeaFixQuality: NMEAFixQualityMode {
+        didSet { store.nmeaFixQuality = nmeaFixQuality }
+    }
+    @Published public var nmeaRotateIdentity: Bool {
+        didSet { store.nmeaRotateIdentity = nmeaRotateIdentity }
+    }
+    @Published public var nmeaJumpMotionCompensation: Bool {
+        didSet { store.nmeaJumpMotionCompensation = nmeaJumpMotionCompensation }
+    }
+    @Published public var nmeaTargetAccuracyMeters: Double {
+        didSet { store.nmeaTargetAccuracyMeters = nmeaTargetAccuracyMeters }
+    }
+    @Published public var pointStaticOffsetRadiusMeters: Double {
+        didSet { store.pointStaticOffsetRadiusMeters = pointStaticOffsetRadiusMeters }
+    }
+    @Published public var nmeaSteppingEnabled: Bool {
+        didSet { store.nmeaSteppingEnabled = nmeaSteppingEnabled }
+    }
+    @Published public var backgroundAlertEnabled: Bool {
+        didSet {
+            store.backgroundAlertEnabled = backgroundAlertEnabled
+            if backgroundAlertEnabled {
+                alertManager.requestAuthorizationIfNeeded()
+            }
+        }
     }
     @Published public var durationSeconds: Double {
         didSet { store.durationSeconds = durationSeconds }
@@ -263,6 +306,12 @@ public final class RelocViewModel: ObservableObject {
     @Published public private(set) var isLocationReducedAccuracy = false
     @Published public var events: [ProtocolEvent] = []
     @Published public var alertMessage: String?
+    @Published public private(set) var isScreeningEarlyWarning: Bool = false
+    @Published public private(set) var screeningEarlyWarningDetail: String?
+    @Published public private(set) var lastSurgeActionMessage: String?
+    @Published public private(set) var appliedStaticOffsetMeters: Double = 0
+
+    private var lastSurgePurgeUptime: TimeInterval = 0
 
     private var mfiSigner: RLMFiSigner?
     private var session: AccessoryLocationSession?
@@ -368,6 +417,16 @@ public final class RelocViewModel: ObservableObject {
     }
 
     public init() {
+        let initialSurgeConfig = store.surgeConfiguration
+        self.surgeConfiguration = initialSurgeConfig
+        self.surgeClient = SurgeControllerClient(configuration: initialSurgeConfig)
+        self.nmeaFixQuality = store.nmeaFixQuality
+        self.nmeaRotateIdentity = store.nmeaRotateIdentity
+        self.nmeaJumpMotionCompensation = store.nmeaJumpMotionCompensation
+        self.nmeaTargetAccuracyMeters = store.nmeaTargetAccuracyMeters
+        self.pointStaticOffsetRadiusMeters = store.pointStaticOffsetRadiusMeters
+        self.nmeaSteppingEnabled = store.nmeaSteppingEnabled
+        self.backgroundAlertEnabled = store.backgroundAlertEnabled
         self.intervalSeconds = store.intervalSeconds
         self.durationSeconds = store.durationSeconds
         self.gcj02CorrectionEnabled = store.gcj02CorrectionEnabled
@@ -401,6 +460,12 @@ public final class RelocViewModel: ObservableObject {
         self.lastKnownRealLocation = store.loadCachedRealLocation()
         self.lastPersistedRealLocation = self.lastKnownRealLocation
         self.keepAlive.setBackgroundIndicatorEnabled(self.backgroundLocationIndicatorEnabled)
+
+        if initialSurgeConfig.enabled && self.surgeClient.hasAPIKey {
+            Task { @MainActor [weak self] in
+                _ = await self?.surgeClient.refreshStatus()
+            }
+        }
 
         LocationRefreshPresenter.shared.onGuideClosed = { [weak self] in
             self?.handleRefreshGuideClosed()
@@ -2044,24 +2109,41 @@ public final class RelocViewModel: ObservableObject {
             joystickProgress = nil
             joystickCruiseLocked = false
             pendingBackgroundJoystickProgress = nil
-            if let pending = pendingLocation {
-                targetLocation = pending
-                pendingLocation = nil
+            let baseLoc = pendingLocation ?? targetLocation
+            pendingLocation = nil
+            let (effectiveLoc, offsetM) = applyStaticPointOffsetIfNeeded(to: baseLoc)
+            targetLocation = effectiveLoc
+            appliedStaticOffsetMeters = offsetM
+            if offsetM >= 0.5 {
+                appendEvent(ProtocolEvent(
+                    name: "static_point_offset_applied",
+                    detail: String(format: "{\"event\":\"static_point_offset_applied\",\"offset_m\":%.1f}", offsetM)
+                ))
             }
             recordRecent(name: selectedPlaceName, subtitle: selectedPlaceAddress, location: targetLocation)
             persistRecoveryRecord()
+        } else {
+            appliedStaticOffsetMeters = 0
         }
         interruptedSession = nil
 
         let effectiveDuration = durationOverrideSeconds ?? durationSeconds
+        let effectiveAccuracy: Double? = nmeaTargetAccuracyMeters > 0.0 ? nmeaTargetAccuracyMeters : nil
         let config = SessionConfiguration(
             mode: mode,
             intervalSeconds: intervalSeconds,
-            durationSeconds: mode == .probe ? max(20.0, effectiveDuration) : effectiveDuration
+            durationSeconds: mode == .probe ? max(20.0, effectiveDuration) : effectiveDuration,
+            fixQuality: nmeaFixQuality,
+            targetAccuracyMeters: effectiveAccuracy,
+            rotateAccessoryIdentity: nmeaRotateIdentity,
+            jumpMotionCompensation: nmeaJumpMotionCompensation,
+            steppingEnabled: nmeaSteppingEnabled
         )
 
         isAccessoryLocationConfirmed = false
         consecutiveLockLossCount = 0
+        isScreeningEarlyWarning = false
+        screeningEarlyWarningDetail = nil
         resetDeadReckoningTracker()
         needsLocationServiceRefresh = false
         isLocationRefreshGuideActive = false
@@ -2071,6 +2153,24 @@ public final class RelocViewModel: ObservableObject {
         cancelRestoreRecovery()
         injectionPhase = .connecting
         cancelTriggerTasks()
+
+        if backgroundAlertEnabled {
+            alertManager.requestAuthorizationIfNeeded()
+        }
+
+        if surgeConfiguration.enabled && surgeClient.hasAPIKey {
+            let distant = isDistantFromRealLocation || isInspectedLocationDistant
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let report = await self.surgeClient.armForSession(isDistant: distant)
+                self.lastSurgeActionMessage = report.message
+                self.appendEvent(ProtocolEvent(
+                    name: "surge_arm",
+                    detail: "{\"event\":\"surge_arm\",\"succeeded\":\(report.succeeded),\"killed\":\(report.killedCount),\"dns_flushed\":\(report.dnsFlushed),\"msg\":\"\(Self.escapeJSON(report.message))\"}",
+                    isError: report.attempted && !report.succeeded
+                ))
+            }
+        }
 
         // Arm a temporary OS background task until iAP2 auth completes and activates pure CoreLocation
         // background keep-alive (no silent audio playback, no internal GPS wake before auth).
@@ -2225,6 +2325,9 @@ public final class RelocViewModel: ObservableObject {
         snapshot.activeSentences = []
         isAccessoryLocationConfirmed = false
         consecutiveLockLossCount = 0
+        isScreeningEarlyWarning = false
+        screeningEarlyWarningDetail = nil
+        appliedStaticOffsetMeters = 0
         resetDeadReckoningTracker()
         needsLocationServiceRefresh = false
         injectionPhase = .idle
@@ -2234,6 +2337,18 @@ public final class RelocViewModel: ObservableObject {
         }
         store.saveInterruptedSession(nil)
         interruptedSession = nil
+        if surgeConfiguration.enabled && surgeClient.hasAPIKey && surgeConfiguration.autoDisableOnStop {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let report = await self.surgeClient.disarmAfterStop()
+                self.lastSurgeActionMessage = report.message
+                self.appendEvent(ProtocolEvent(
+                    name: "surge_disarm",
+                    detail: "{\"event\":\"surge_disarm\",\"succeeded\":\(report.succeeded),\"msg\":\"\(Self.escapeJSON(report.message))\"}",
+                    isError: report.attempted && !report.succeeded
+                ))
+            }
+        }
         beginRealLocationRecovery()
     }
 
@@ -2570,6 +2685,8 @@ public final class RelocViewModel: ObservableObject {
         lastAccessoryVerticalAccuracy = nil
         consecutiveVertAccIncreases = 0
         lastAccessoryReportedCoordinate = nil
+        isScreeningEarlyWarning = false
+        screeningEarlyWarningDetail = nil
     }
 
     private func evaluateCoreLocationConfirmation(_ telemetry: LiveLocationTelemetry?) {
@@ -2678,6 +2795,36 @@ public final class RelocViewModel: ObservableObject {
             }
             lastAccessoryVerticalAccuracy = telemetry.verticalAccuracy >= 0 ? telemetry.verticalAccuracy : nil
             lastAccessoryReportedCoordinate = CLLocationCoordinate2D(latitude: telemetry.latitude, longitude: telemetry.longitude)
+            if consecutiveVertAccIncreases >= 3 && telemetry.verticalAccuracy >= 10.0 && consecutiveVertAccIncreases < 6 {
+                let culprit = currentEnvironmentEvaluation.primaryCulprit
+                if !isScreeningEarlyWarning {
+                    isScreeningEarlyWarning = true
+                    screeningEarlyWarningDetail = culprit
+                    appendEvent(ProtocolEvent(
+                        name: "accessory_screening_early_warning",
+                        detail: String(format: "{\"event\":\"accessory_screening_early_warning\",\"vert_acc_m\":%.1f,\"increases\":%d}", telemetry.verticalAccuracy, consecutiveVertAccIncreases),
+                        isError: true
+                    ))
+                } else {
+                    screeningEarlyWarningDetail = culprit
+                }
+                let nowUptime = ProcessInfo.processInfo.systemUptime
+                if surgeConfiguration.enabled && surgeClient.hasAPIKey && (lastSurgePurgeUptime == 0 || nowUptime - lastSurgePurgeUptime >= 20.0) {
+                    lastSurgePurgeUptime = nowUptime
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        let report = await self.surgeClient.purgeLocationStateNow()
+                        self.lastSurgeActionMessage = report.message
+                        self.appendEvent(ProtocolEvent(
+                            name: "surge_auto_purge_early_warning",
+                            detail: "{\"event\":\"surge_auto_purge_early_warning\",\"succeeded\":\(report.succeeded),\"killed\":\(report.killedCount)}"
+                        ))
+                    }
+                }
+            } else if consecutiveVertAccIncreases == 0 {
+                isScreeningEarlyWarning = false
+                screeningEarlyWarningDetail = nil
+            }
             if consecutiveVertAccIncreases >= 6 && telemetry.verticalAccuracy >= 20.0 {
                 isDeadReckoningFrozen = true
             }
@@ -2738,6 +2885,8 @@ public final class RelocViewModel: ObservableObject {
             isAccessoryLocationConfirmed = confirmed
             session?.markCoreLocationConfirmed(confirmed)
             if confirmed {
+                isScreeningEarlyWarning = false
+                screeningEarlyWarningDetail = nil
                 needsLocationServiceRefresh = false
                 lockWatchdogTask?.cancel()
                 lockWatchdogTask = nil
@@ -2768,6 +2917,13 @@ public final class RelocViewModel: ObservableObject {
                     detail: String(format: "{\"event\":\"accessory_lock_lost\",\"reason\":\"%@\",\"distance_m\":%.1f,\"vert_acc_m\":%.1f}", reason, distance, telemetry.verticalAccuracy),
                     isError: isDeadReckoningFrozen
                 ))
+                if backgroundAlertEnabled {
+                    alertManager.notifyLockLost(
+                        reason: reason,
+                        placeName: selectedPlaceName,
+                        hint: currentEnvironmentEvaluation.primaryCulprit
+                    )
+                }
                 session?.triggerFastBurst(seconds: 15.0)
                 keepAlive.nudgeLocationSubscription()
                 if isDeadReckoningFrozen {
@@ -2783,6 +2939,13 @@ public final class RelocViewModel: ObservableObject {
                 detail: String(format: "{\"event\":\"accessory_screening_blocked\",\"distance_m\":%.1f,\"vert_acc_m\":%.1f}", distance, telemetry.verticalAccuracy),
                 isError: true
             ))
+            if backgroundAlertEnabled {
+                alertManager.notifyLockLost(
+                    reason: "dead_reckoning_screening_block",
+                    placeName: selectedPlaceName,
+                    hint: currentEnvironmentEvaluation.primaryCulprit
+                )
+            }
             updateInjectionPhase()
         }
     }
@@ -2908,7 +3071,7 @@ public final class RelocViewModel: ObservableObject {
             self.locationRefreshRetryCount += 1
             self.locationRefreshSawDisabled = false
             self.needsLocationServiceRefresh = true
-            let nextSecs = min(30, max(self.effectiveRefreshCountdownSeconds, 25))
+            let nextSecs = min(60, max(self.effectiveRefreshCountdownSeconds, self.locationRefreshRetryCount >= 2 ? 45 : 30))
             LocationRefreshPresenter.shared.updateLocationRefresh(
                 step: 1,
                 headline: L10n.tr("pip.step3.retry_longer.headline"),
@@ -2939,8 +3102,9 @@ public final class RelocViewModel: ObservableObject {
         postRefreshRecoveryTask = nil
         keepAlive.beginTransientBackgroundBridge(reason: "Reloc.LocationRefreshCountdown")
         let baseCountdown = effectiveRefreshCountdownSeconds
-        let rawCountdown = locationRefreshRetryCount > 0 ? max(baseCountdown, 25) : baseCountdown
-        let countdownTotal = max(5, min(30, rawCountdown))
+        let escalatedMin = locationRefreshRetryCount >= 2 ? 45 : (locationRefreshRetryCount == 1 ? 30 : baseCountdown)
+        let rawCountdown = max(baseCountdown, escalatedMin)
+        let countdownTotal = max(5, min(60, rawCountdown))
         refreshCountdownTask = Task { @MainActor [weak self] in
             for remaining in stride(from: countdownTotal, through: 1, by: -1) {
                 guard !Task.isCancelled, let self, self.isLocationRefreshGuideActive else { return }
@@ -3295,7 +3459,8 @@ public final class RelocViewModel: ObservableObject {
             }
             return
         }
-        guard url.scheme?.lowercased() == "reloc" else { return }
+        let scheme = url.scheme?.lowercased()
+        guard scheme == "reloc" || scheme == "relocpro" else { return }
         let action = (url.host ?? "").lowercased()
         let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
         let queryItems = components?.queryItems ?? []
@@ -3413,5 +3578,184 @@ public final class RelocViewModel: ObservableObject {
                 break
             }
         }
+    }
+
+    // MARK: - Reloc Pro Environment Radar, Surge & Diagnostics
+
+    public var currentEnvironmentEvaluation: EnvironmentEvaluation {
+        environmentMonitor.evaluate(
+            distanceMeters: distanceFromRealLocationMeters,
+            surgeEnabled: surgeConfiguration.enabled,
+            surgeConnected: surgeClient.connectionState.isConnected,
+            surgeModuleEnabled: surgeClient.isTargetModuleEnabled,
+            surgeLocationConnCount: surgeClient.activeLocationConnCount
+        )
+    }
+
+    public func applyStaticPointOffsetIfNeeded(to location: TargetLocation) -> (location: TargetLocation, offsetMeters: Double) {
+        let maxRadius = pointStaticOffsetRadiusMeters
+        guard maxRadius >= 1.0 else {
+            return (location, 0.0)
+        }
+        let r = maxRadius * sqrt(Double.random(in: 0.0...1.0))
+        let theta = Double.random(in: 0.0..<(2.0 * .pi))
+        let metersPerDegLat = 111_320.0
+        let metersPerDegLon = max(10_000.0, 111_320.0 * cos(location.latitude * .pi / 180.0))
+        let dLat = (r * cos(theta)) / metersPerDegLat
+        let dLon = (r * sin(theta)) / metersPerDegLon
+        let shifted = TargetLocation(
+            latitude: min(89.999, max(-89.999, location.latitude + dLat)),
+            longitude: ((location.longitude + dLon + 540.0).truncatingRemainder(dividingBy: 360.0)) - 180.0,
+            altitude: location.altitude,
+            speedKnots: location.speedKnots,
+            courseDegrees: location.courseDegrees
+        )
+        return (shifted, r)
+    }
+
+    public func purgeSurgeLocationStateNow() {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let report = await self.surgeClient.purgeLocationStateNow()
+            self.lastSurgeActionMessage = report.message
+            self.appendEvent(ProtocolEvent(
+                name: "surge_manual_purge",
+                detail: "{\"event\":\"surge_manual_purge\",\"succeeded\":\(report.succeeded),\"killed\":\(report.killedCount)}",
+                isError: report.attempted && !report.succeeded
+            ))
+        }
+    }
+
+    private struct SanitizedSurgeDiagnosticConfig: Codable {
+        let enabled: Bool
+        let baseURL: String
+        let moduleName: String
+        let autoMode: String
+        let autoKillLocationConnections: Bool
+        let autoDisableOnStop: Bool
+        let hasAPIKeyConfigured: Bool
+    }
+
+    private struct NMEADiagnosticConfig: Codable {
+        let intervalSeconds: Double
+        let fixQuality: Int
+        let rotateAccessoryIdentity: Bool
+        let jumpMotionCompensation: Bool
+        let targetAccuracyMeters: Double
+        let pointStaticOffsetRadiusMeters: Double
+        let steppingEnabled: Bool
+        let appliedStaticOffsetMeters: Double
+    }
+
+    private struct SessionDiagnosticSnapshot: Codable {
+        let isRunning: Bool
+        let mode: String
+        let linkReady: Bool
+        let identified: Bool
+        let authenticated: Bool
+        let activeSentences: [UInt16]
+        let packetsAcknowledged: Int
+        let lastError: String?
+        let injectionPhase: String
+        let isAccessoryLocationConfirmed: Bool
+    }
+
+    private struct DiagnosticEventRecord: Codable {
+        let timestamp: Date
+        let name: String
+        let detail: String
+        let isError: Bool
+    }
+
+    private struct RelocDiagnosticBundle: Codable {
+        let appVersion: String
+        let buildNumber: String
+        let bundleIdentifier: String
+        let capturedAt: Date
+        let environment: EnvironmentDiagnosticSnapshot
+        let surgeConfig: SanitizedSurgeDiagnosticConfig
+        let nmeaConfig: NMEADiagnosticConfig
+        let sessionSnapshot: SessionDiagnosticSnapshot
+        let recentEvents: [DiagnosticEventRecord]
+    }
+
+    public func exportDiagnosticBundle() throws -> URL {
+        environmentMonitor.refreshNow()
+        let info = Bundle.main.infoDictionary
+        let version = (info?["CFBundleShortVersionString"] as? String) ?? "2.0.0"
+        let build = (info?["CFBundleVersion"] as? String) ?? "9"
+        let bundleID = Bundle.main.bundleIdentifier ?? "app.xavierlab.reloc"
+
+        let envSnap = environmentMonitor.snapshotForDiagnostics(
+            distanceMeters: distanceFromRealLocationMeters,
+            surgeEnabled: surgeConfiguration.enabled,
+            surgeConnected: surgeClient.connectionState.isConnected,
+            surgeModuleEnabled: surgeClient.isTargetModuleEnabled,
+            surgeLocationConnCount: surgeClient.activeLocationConnCount
+        )
+        let surgeSnap = SanitizedSurgeDiagnosticConfig(
+            enabled: surgeConfiguration.enabled,
+            baseURL: surgeConfiguration.baseURL,
+            moduleName: surgeConfiguration.moduleName,
+            autoMode: surgeConfiguration.autoMode.rawValue,
+            autoKillLocationConnections: surgeConfiguration.autoKillLocationConnections,
+            autoDisableOnStop: surgeConfiguration.autoDisableOnStop,
+            hasAPIKeyConfigured: surgeClient.hasAPIKey
+        )
+        let nmeaSnap = NMEADiagnosticConfig(
+            intervalSeconds: intervalSeconds,
+            fixQuality: nmeaFixQuality.rawValue,
+            rotateAccessoryIdentity: nmeaRotateIdentity,
+            jumpMotionCompensation: nmeaJumpMotionCompensation,
+            targetAccuracyMeters: nmeaTargetAccuracyMeters,
+            pointStaticOffsetRadiusMeters: pointStaticOffsetRadiusMeters,
+            steppingEnabled: nmeaSteppingEnabled,
+            appliedStaticOffsetMeters: appliedStaticOffsetMeters
+        )
+        let sessSnap = SessionDiagnosticSnapshot(
+            isRunning: snapshot.isRunning,
+            mode: snapshot.mode.rawValue,
+            linkReady: snapshot.linkReady,
+            identified: snapshot.identified,
+            authenticated: snapshot.authenticated,
+            activeSentences: snapshot.activeSentences,
+            packetsAcknowledged: snapshot.packetsAcknowledged,
+            lastError: snapshot.lastError,
+            injectionPhase: String(describing: injectionPhase),
+            isAccessoryLocationConfirmed: isAccessoryLocationConfirmed
+        )
+        let recent = events.suffix(200).map {
+            DiagnosticEventRecord(timestamp: $0.timestamp, name: $0.name, detail: $0.detail, isError: $0.isError)
+        }
+        let bundle = RelocDiagnosticBundle(
+            appVersion: version,
+            buildNumber: build,
+            bundleIdentifier: bundleID,
+            capturedAt: Date(),
+            environment: envSnap,
+            surgeConfig: surgeSnap,
+            nmeaConfig: nmeaSnap,
+            sessionSnapshot: sessSnap,
+            recentEvents: recent
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        let data = try encoder.encode(bundle)
+
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.dateFormat = "yyyyMMdd_HHmmss"
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("RelocDiagnostics", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let fileURL = dir.appendingPathComponent("Reloc_Diag_\(df.string(from: Date())).json")
+        try data.write(to: fileURL, options: .atomic)
+        return fileURL
+    }
+
+    private static func escapeJSON(_ s: String) -> String {
+        s.replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+            .replacingOccurrences(of: "\n", with: "\\n")
     }
 }

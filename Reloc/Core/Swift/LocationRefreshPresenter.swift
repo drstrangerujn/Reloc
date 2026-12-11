@@ -61,7 +61,7 @@ final class LocationRefreshPresenter: NSObject, ObservableObject {
         dismissTimer = nil
         stopHeartbeat()
 
-        let clampedSecs = max(5, min(30, countdownSeconds))
+        let clampedSecs = max(5, min(60, countdownSeconds))
         self.stepIndex = 1
         self.headline = L10n.tr("pip.step1.headline")
         self.subtitle = isDistant

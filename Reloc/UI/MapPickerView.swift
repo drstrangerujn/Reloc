@@ -1122,6 +1122,8 @@ struct MapPickerView: View {
                 distantLocationWarningBanner(distMeters)
             }
 
+            environmentRadarStrip
+
             HStack(spacing: 10) {
                 if viewModel.snapshot.isRunning {
                     if viewModel.pendingLocation != nil {
@@ -1310,6 +1312,8 @@ struct MapPickerView: View {
             } else if viewModel.isInspectedLocationDistant, let distMeters = viewModel.distanceFromRealLocationMeters {
                 distantLocationWarningBanner(distMeters)
             }
+
+            environmentRadarStrip
 
             HStack(spacing: 10) {
                 if viewModel.isJoystickSessionActive {
@@ -1815,6 +1819,8 @@ struct MapPickerView: View {
                 distantLocationWarningBanner(distMeters)
             }
 
+            environmentRadarStrip
+
             // Primary Action CTA
             HStack(spacing: 10) {
                 if viewModel.isRouteSessionActive {
@@ -2262,6 +2268,25 @@ struct MapPickerView: View {
             }
             .padding(9)
             .background(RelocTheme.accent.opacity(0.10), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        }
+    }
+
+    @ViewBuilder
+    private var environmentRadarStrip: some View {
+        if viewModel.snapshot.isRunning
+            || viewModel.isInspectedLocationDistant
+            || viewModel.isDistantFromRealLocation
+            || viewModel.isScreeningEarlyWarning {
+            EnvironmentRadarBanner(
+                monitor: viewModel.environmentMonitor,
+                surgeClient: viewModel.surgeClient,
+                distanceMeters: viewModel.distanceFromRealLocationMeters,
+                surgeEnabled: viewModel.surgeConfiguration.enabled,
+                isEarlyWarning: viewModel.isScreeningEarlyWarning,
+                earlyWarningDetail: viewModel.screeningEarlyWarningDetail,
+                onPurge: { viewModel.purgeSurgeLocationStateNow() },
+                onOpenSettings: switchToConfig
+            )
         }
     }
 

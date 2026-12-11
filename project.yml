@@ -1,6 +1,6 @@
 name: Reloc
 options:
-  bundleIdPrefix: dev.reloc
+  bundleIdPrefix: app.xavierlab
   developmentLanguage: en
   knownRegions:
     - en
@@ -40,9 +40,9 @@ targets:
     info:
       path: Reloc/Info.plist
       properties:
-        CFBundleDisplayName: Reloc
-        CFBundleShortVersionString: "1.0.7"
-        CFBundleVersion: "8"
+        CFBundleDisplayName: Reloc Pro
+        CFBundleShortVersionString: "2.0.0"
+        CFBundleVersion: "9"
         LSRequiresIPhoneOS: true
         LSSupportsOpeningDocumentsInPlace: false
         UIFileSharingEnabled: false
@@ -60,12 +60,18 @@ targets:
           - UIInterfaceOrientationLandscapeRight
         NSLocationWhenInUseUsageDescription: Used during location injection to keep Reloc running in the background and trigger system Location Services subscription.
         NSLocationAlwaysAndWhenInUseUsageDescription: Used during location injection to keep Reloc active in the background and prevent system suspension from dropping the simulated location.
+        NSLocalNetworkUsageDescription: Connects to local Surge HTTP API (127.0.0.1) to toggle anti-snapback rules and flush Apple location connections.
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+        LSApplicationQueriesSchemes:
+          - surge
         UIBackgroundModes:
           - location
           - audio
         CFBundleURLTypes:
-          - CFBundleURLName: dev.reloc.ios
+          - CFBundleURLName: app.xavierlab.reloc
             CFBundleURLSchemes:
+              - relocpro
               - reloc
         CFBundleDocumentTypes:
           - CFBundleTypeName: GPX Route
@@ -90,7 +96,8 @@ targets:
                 - application/gpx+xml
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: dev.reloc.ios
+        PRODUCT_BUNDLE_IDENTIFIER: app.xavierlab.reloc
+        DEVELOPMENT_TEAM: 4GW3Y5JS5M
         SWIFT_OBJC_BRIDGING_HEADER: Reloc/Core/ObjC/Reloc-Bridging-Header.h
         INFOPLIST_FILE: Reloc/Info.plist
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
@@ -99,6 +106,9 @@ targets:
       - sdk: Security.framework
       - sdk: MapKit.framework
       - sdk: CoreLocation.framework
+      - sdk: CoreTelephony.framework
+      - sdk: Network.framework
+      - sdk: UserNotifications.framework
       - sdk: AVFoundation.framework
       - sdk: AVKit.framework
       - sdk: AppIntents.framework
