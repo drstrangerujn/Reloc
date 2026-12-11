@@ -67,7 +67,7 @@ public struct AccessoryIdentityProfile: Equatable, Sendable {
             model: "Loc1,1",
             manufacturer: "Field",
             serialNumber: serial,
-            firmwareVersion: "2.1.0",
+            firmwareVersion: "2.2.0",
             hardwareVersion: "1.0"
         )
     }
@@ -173,29 +173,18 @@ public enum NMEAGenerator {
         return top * (1.0 - ty) + bot * ty
     }
 
-    /// Great-circle Haversine distance in meters.
+    /// Great-circle Haversine distance in meters (antimeridian-safe).
     public static func greatCircleDistanceMeters(lat1: Double, lon1: Double, lat2: Double, lon2: Double) -> Double {
-        let r = 6_371_000.0
-        let p1 = lat1 * .pi / 180.0
-        let p2 = lat2 * .pi / 180.0
-        let dp = (lat2 - lat1) * .pi / 180.0
-        let dl = (lon2 - lon1) * .pi / 180.0
-        let a = sin(dp * 0.5) * sin(dp * 0.5) + cos(p1) * cos(p2) * sin(dl * 0.5) * sin(dl * 0.5)
-        return 2.0 * r * atan2(sqrt(a), sqrt(max(0.0, 1.0 - a)))
+        RouteGeometry.distanceMeters(lat1: lat1, lon1: lon1, lat2: lat2, lon2: lon2)
     }
 
     /// Initial great-circle bearing in degrees [0, 360) from coordinate 1 to coordinate 2.
     public static func initialBearingDegrees(lat1: Double, lon1: Double, lat2: Double, lon2: Double) -> Double {
-        let p1 = lat1 * .pi / 180.0
-        let p2 = lat2 * .pi / 180.0
-        let dl = (lon2 - lon1) * .pi / 180.0
-        let y = sin(dl) * cos(p2)
-        let x = cos(p1) * sin(p2) - sin(p1) * cos(p2) * cos(dl)
-        let deg = atan2(y, x) * 180.0 / .pi
-        return ((deg.truncatingRemainder(dividingBy: 360.0)) + 360.0).truncatingRemainder(dividingBy: 360.0)
+        RouteGeometry.bearingDegrees(lat1: lat1, lon1: lon1, lat2: lat2, lon2: lon2)
     }
 
     /// Spherical linear interpolation along the great circle between two points (`fraction` in 0...1).
+    /// Guards antipodal points safely with an antimeridian-aware fallback so sin(d) -> 0 never yields NaN.
     public static func interpolateGreatCircle(
         from a: TargetLocation,
         to b: TargetLocation,
@@ -208,12 +197,20 @@ public enum NMEAGenerator {
         let lon1 = a.longitude * .pi / 180.0
         let lat2 = b.latitude * .pi / 180.0
         let lon2 = b.longitude * .pi / 180.0
-        let d = 2.0 * asin(sqrt(
-            pow(sin((lat2 - lat1) * 0.5), 2)
-                + cos(lat1) * cos(lat2) * pow(sin((lon2 - lon1) * 0.5), 2)
-        ))
+        let dLat = lat2 - lat1
+        let dLon = RouteGeometry.deltaLongitude(from: a.longitude, to: b.longitude) * .pi / 180.0
+        let h = sin(dLat * 0.5) * sin(dLat * 0.5) + cos(lat1) * cos(lat2) * sin(dLon * 0.5) * sin(dLon * 0.5)
+        let d = 2.0 * asin(min(1.0, sqrt(max(0.0, h))))
         guard d > 1e-9 else { return b }
         let sinD = sin(d)
+        guard abs(sinD) > 1e-9 else {
+            let pt = RouteGeometry.interpolatePoint(
+                from: RoutePoint(latitude: a.latitude, longitude: a.longitude, altitude: a.altitude),
+                to: RoutePoint(latitude: b.latitude, longitude: b.longitude, altitude: b.altitude),
+                t: f
+            )
+            return TargetLocation(latitude: pt.latitude, longitude: pt.longitude, altitude: pt.altitude)
+        }
         let w1 = sin((1.0 - f) * d) / sinD
         let w2 = sin(f * d) / sinD
         let x = w1 * cos(lat1) * cos(lon1) + w2 * cos(lat2) * cos(lon2)
@@ -650,7 +647,7 @@ public enum CoordinateTransform {
         let dAlt = Double.random(in: -0.3...0.3)
         var copy = location
         copy.latitude = min(90.0, max(-90.0, location.latitude + dLat))
-        copy.longitude = min(180.0, max(-180.0, location.longitude + dLon))
+        copy.longitude = RouteGeometry.wrapLongitude(location.longitude + dLon)
         copy.altitude = min(50_000.0, max(-500.0, baseAlt + dAlt))
         return copy
     }

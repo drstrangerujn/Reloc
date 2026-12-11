@@ -183,8 +183,13 @@ final class WebMercatorCanvasView: UIView, UIGestureRecognizerDelegate {
     private var routeWaypointViews: [RouteBadgeView] = []
     private var routePolylineNorms: [CGPoint] = []
     private var routeWaypointNorms: [CGPoint] = []
-    private var lastPolylineSignature = ""
-    private var lastWaypointsSignature = ""
+    private var lastPolylineSignature: UInt64 = 0
+    private var lastWaypointsSignature: UInt64 = 0
+    private var hasAppliedInitialPins = false
+    private var pinsNeedLayout = false
+    private var lastIsRunning = false
+    private var lastHeadingDegrees: Double?
+    private var lastRouteColorIsRunning: Bool?
 
     private var panGesture: UIPanGestureRecognizer?
     private var pinchGesture: UIPinchGestureRecognizer?
@@ -423,50 +428,61 @@ final class WebMercatorCanvasView: UIView, UIGestureRecognizerDelegate {
         showActive: Bool = true,
         deferLayout: Bool = false
     ) {
-        activeCoord = active
-        pendingCoord = pending
-        showActivePin = showActive
-        activePin.setRunning(isRunning)
-        activePin.setHeading(headingDegrees)
-        activePin.isHidden = !showActive
-        pendingPin.isHidden = (pending == nil)
-        if !deferLayout {
+        let activeChanged = !hasAppliedInitialPins
+            || activeCoord.latitude != active.latitude
+            || activeCoord.longitude != active.longitude
+        let pendingChanged = !hasAppliedInitialPins
+            || pendingCoord?.latitude != pending?.latitude
+            || pendingCoord?.longitude != pending?.longitude
+        let showChanged = !hasAppliedInitialPins || showActivePin != showActive
+        let runningChanged = !hasAppliedInitialPins || lastIsRunning != isRunning
+        let headingChanged = !hasAppliedInitialPins || lastHeadingDegrees != headingDegrees
+        let directionalChanged = !hasAppliedInitialPins || ((lastHeadingDegrees != nil) != (headingDegrees != nil))
+        hasAppliedInitialPins = true
+
+        if activeChanged || pendingChanged || showChanged || directionalChanged {
+            pinsNeedLayout = true
+        }
+        if activeChanged {
+            activeCoord = active
+        }
+        if pendingChanged {
+            pendingCoord = pending
+            pendingPin.isHidden = (pending == nil)
+        }
+        if showChanged {
+            showActivePin = showActive
+            activePin.isHidden = !showActive
+        }
+        if runningChanged {
+            lastIsRunning = isRunning
+            activePin.setRunning(isRunning)
+        }
+        if headingChanged {
+            lastHeadingDegrees = headingDegrees
+            activePin.setHeading(headingDegrees)
+        }
+        if !deferLayout && pinsNeedLayout {
+            pinsNeedLayout = false
             layoutPins()
         }
     }
 
-    private static func polylineSignature(for polyline: [CLLocationCoordinate2D]) -> String {
-        guard !polyline.isEmpty else { return "" }
-        var hash: UInt64 = 14695981039346656037
-        let strideStep = max(1, polyline.count / 32)
-        var idx = 0
-        while idx < polyline.count {
-            let c = polyline[idx]
-            let latBits = Int64((c.latitude * 1e5).rounded())
-            let lonBits = Int64((c.longitude * 1e5).rounded())
-            hash = (hash ^ UInt64(bitPattern: latBits)) &* 1099511628211
-            hash = (hash ^ UInt64(bitPattern: lonBits)) &* 1099511628211
-            idx += strideStep
-        }
-        if let last = polyline.last {
-            let latBits = Int64((last.latitude * 1e5).rounded())
-            let lonBits = Int64((last.longitude * 1e5).rounded())
-            hash = (hash ^ UInt64(bitPattern: latBits)) &* 1099511628211
-            hash = (hash ^ UInt64(bitPattern: lonBits)) &* 1099511628211
-        }
-        return "\(polyline.count):\(hash)"
-    }
-
     func updateRoute(polyline: [CLLocationCoordinate2D], waypoints: [CLLocationCoordinate2D], isRunning: Bool) {
-        routeStrokeLayer.strokeColor = (isRunning ? UIColor(RelocTheme.emerald) : UIColor(RelocTheme.accent)).cgColor
+        if lastRouteColorIsRunning != isRunning {
+            lastRouteColorIsRunning = isRunning
+            routeStrokeLayer.strokeColor = (isRunning ? UIColor(RelocTheme.emerald) : UIColor(RelocTheme.accent)).cgColor
+        }
 
-        let polySig = Self.polylineSignature(for: polyline)
+        var routeChanged = false
+        let polySig = MapGeometryHash.polylineSignature(for: polyline)
         if polySig != lastPolylineSignature {
             lastPolylineSignature = polySig
             routePolylineNorms = polyline.map { WebMercatorProjection.toNormalized($0) }
+            routeChanged = true
         }
 
-        let wpSig = waypoints.map { String(format: "%.5f,%.5f", $0.latitude, $0.longitude) }.joined(separator: ";")
+        let wpSig = MapGeometryHash.waypointsSignature(for: waypoints)
         if wpSig != lastWaypointsSignature {
             lastWaypointsSignature = wpSig
             routeWaypointNorms = waypoints.map { WebMercatorProjection.toNormalized($0) }
@@ -494,8 +510,12 @@ final class WebMercatorCanvasView: UIView, UIGestureRecognizerDelegate {
                 routeWaypointViews.append(badge)
             }
             updateWaypointDragInteraction()
+            routeChanged = true
         }
-        layoutPins()
+        if pinsNeedLayout || routeChanged {
+            pinsNeedLayout = false
+            layoutPins()
+        }
     }
 
     private func updateWaypointDragInteraction() {

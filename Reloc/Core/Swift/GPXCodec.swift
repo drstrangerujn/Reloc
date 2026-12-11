@@ -58,7 +58,7 @@ public enum GPXCodec {
         guard !data.isEmpty else { throw GPXCodecError.unreadableFile }
         guard data.count <= maxImportBytes else { throw GPXCodecError.fileTooLarge }
 
-        let delegate = GPXParserDelegate(defaultAltitude: defaultAltitude)
+        let delegate = GPXParserDelegate()
         let parser = XMLParser(data: data)
         parser.delegate = delegate
         parser.shouldProcessNamespaces = false
@@ -123,14 +123,14 @@ public enum GPXCodec {
 
         // Preserve exact geometry while capping very dense multi-hour 1 Hz logs to keep map rendering & storage crisp.
         if cleaned.count > maxRouteVertices {
-            cleaned = simplifyDouglasPeucker(cleaned, toleranceMeters: 1.5, maxVertices: maxRouteVertices)
+            cleaned = RouteGeometry.simplifyToMaxVertices(cleaned, toleranceMeters: 1.5, maxVertices: maxRouteVertices)
         }
 
         let totalDist = RouteGeometry.totalDistance(of: cleaned)
-        guard totalDist >= 1.0 else {
+        guard totalDist >= 1.0, let firstPt = cleaned.first, let lastPt = cleaned.last else {
             throw GPXCodecError.noCoordinates
         }
-        let endGap = RouteGeometry.distanceMeters(from: cleaned.first!, to: cleaned.last!)
+        let endGap = RouteGeometry.distanceMeters(from: firstPt, to: lastPt)
         let isClosedLoop = totalDist >= 60.0 && endGap <= min(50.0, max(25.0, totalDist * 0.08))
 
         let resolvedName = cleanName(preferredName) ?? cleanName(fallbackName)
@@ -342,84 +342,6 @@ public enum GPXCodec {
         return limited.isEmpty ? "Reloc_Route" : limited
     }
 
-    private static func simplifyDouglasPeucker(
-        _ points: [RoutePoint],
-        toleranceMeters: Double,
-        maxVertices: Int
-    ) -> [RoutePoint] {
-        guard points.count > maxVertices else { return points }
-        var tol = toleranceMeters
-        var simplified = points
-        for _ in 0..<6 {
-            simplified = rdp(simplified, epsilonMeters: tol)
-            if simplified.count <= maxVertices {
-                return simplified
-            }
-            tol *= 1.8
-        }
-        // Final uniform stride guarantee preserving exact endpoints.
-        let step = Double(simplified.count - 1) / Double(maxVertices - 1)
-        var out: [RoutePoint] = []
-        out.reserveCapacity(maxVertices)
-        for i in 0..<(maxVertices - 1) {
-            out.append(simplified[Int((Double(i) * step).rounded())])
-        }
-        out.append(simplified[simplified.count - 1])
-        return out
-    }
-
-    private static func rdp(_ points: [RoutePoint], epsilonMeters: Double) -> [RoutePoint] {
-        guard points.count >= 3 else { return points }
-        var keep = [Bool](repeating: false, count: points.count)
-        keep[0] = true
-        keep[points.count - 1] = true
-
-        var stack: [(Int, Int)] = [(0, points.count - 1)]
-        while let (start, end) = stack.popLast() {
-            guard end - start >= 2 else { continue }
-            var maxDist = -1.0
-            var splitIdx = start
-            let a = points[start]
-            let b = points[end]
-            for i in (start + 1)..<end {
-                let d = perpendicularDistanceMeters(point: points[i], lineStart: a, lineEnd: b)
-                if d > maxDist {
-                    maxDist = d
-                    splitIdx = i
-                }
-            }
-            if maxDist > epsilonMeters {
-                keep[splitIdx] = true
-                stack.append((start, splitIdx))
-                stack.append((splitIdx, end))
-            }
-        }
-        return zip(points, keep).compactMap { $1 ? $0 : nil }
-    }
-
-    private static func perpendicularDistanceMeters(
-        point p: RoutePoint,
-        lineStart a: RoutePoint,
-        lineEnd b: RoutePoint
-    ) -> Double {
-        let cosLat = max(0.01, cos(a.latitude * .pi / 180.0))
-        let ax = 0.0, ay = 0.0
-        let bx = (b.longitude - a.longitude) * 111_320.0 * cosLat
-        let by = (b.latitude - a.latitude) * 111_320.0
-        let px = (p.longitude - a.longitude) * 111_320.0 * cosLat
-        let py = (p.latitude - a.latitude) * 111_320.0
-        let dx = bx - ax
-        let dy = by - ay
-        let lenSq = dx * dx + dy * dy
-        if lenSq < 1e-6 {
-            return hypot(px, py)
-        }
-        let t = max(0.0, min(1.0, (px * dx + py * dy) / lenSq))
-        let projX = ax + t * dx
-        let projY = ay + t * dy
-        return hypot(px - projX, py - projY)
-    }
-
     // MARK: - XMLParser Delegate
 
     private struct ParsedPoint {
@@ -430,8 +352,6 @@ public enum GPXCodec {
     }
 
     private final class GPXParserDelegate: NSObject, XMLParserDelegate {
-        private let defaultAltitude: Double
-
         var metadataName: String?
         var trackName: String?
         var routeName: String?
@@ -443,10 +363,6 @@ public enum GPXCodec {
         private var currentText = ""
         private var currentPoint: ParsedPoint?
         private var currentPointKind: String?
-
-        init(defaultAltitude: Double) {
-            self.defaultAltitude = defaultAltitude
-        }
 
         private static func localName(_ elementName: String) -> String {
             if let colon = elementName.lastIndex(of: ":") {

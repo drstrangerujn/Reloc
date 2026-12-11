@@ -227,36 +227,55 @@ static BOOL RLVerifyZeroSum(const uint8_t *bytes, NSUInteger length) {
 
 @implementation RLIAP2MessageBuffer {
     NSMutableData *_buffer;
+    NSUInteger _readOffset;
 }
 
 - (instancetype)init {
     self = [super init];
     if (!self) return nil;
     _buffer = [NSMutableData data];
+    _readOffset = 0;
     return self;
 }
 
 - (nullable NSArray<RLIAP2Message *> *)feedData:(NSData *)data
                                           error:(NSError * _Nullable * _Nullable)error {
+    if (_readOffset > 0 && _readOffset >= _buffer.length) {
+        _buffer.length = 0;
+        _readOffset = 0;
+    }
     if (data.length > 0) {
         [_buffer appendData:data];
     }
 
     NSMutableArray<RLIAP2Message *> *messages = [NSMutableArray array];
-    while (_buffer.length >= 6) {
-        const uint8_t *b = _buffer.bytes;
+    const uint8_t *base = (const uint8_t *)_buffer.bytes;
+    NSUInteger totalLength = _buffer.length;
+
+    while ((totalLength - _readOffset) >= 6) {
+        const uint8_t *b = base + _readOffset;
         uint16_t size = (uint16_t)(((uint16_t)b[2] << 8) | b[3]);
         uint16_t identifier = (uint16_t)(((uint16_t)b[4] << 8) | b[5]);
         if (b[0] != 0x40 || b[1] != 0x40 || size < 6) {
+            _buffer.length = 0;
+            _readOffset = 0;
             if (error) *error = RLIAP2Err(@"Invalid iAP2 control message header");
             return nil;
         }
-        if (_buffer.length < size) {
+        if ((totalLength - _readOffset) < size) {
             break;
         }
-        NSData *body = [_buffer subdataWithRange:NSMakeRange(6, size - 6)];
+        NSData *body = (size > 6) ? [NSData dataWithBytes:b + 6 length:size - 6] : [NSData data];
         [messages addObject:[[RLIAP2Message alloc] initWithIdentifier:identifier body:body]];
-        [_buffer replaceBytesInRange:NSMakeRange(0, size) withBytes:NULL length:0];
+        _readOffset += size;
+    }
+
+    if (_readOffset >= totalLength) {
+        _buffer.length = 0;
+        _readOffset = 0;
+    } else if (_readOffset >= 4096 && _readOffset * 2 >= totalLength) {
+        [_buffer replaceBytesInRange:NSMakeRange(0, _readOffset) withBytes:NULL length:0];
+        _readOffset = 0;
     }
 
     return [messages copy];

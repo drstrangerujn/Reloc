@@ -1,4 +1,6 @@
+#define __STDC_WANT_LIB_EXT1__ 1
 #import "RLASN1DER.h"
+#include <string.h>
 
 NSErrorDomain const RLErrorDomain = @"com.reloc.core.error";
 
@@ -260,7 +262,9 @@ NSData * _Nullable RLDERExtractECP256PrivateScalar(NSData *sec1DER,
     uint8_t scalar[32];
     memset(scalar, 0, sizeof(scalar));
     memcpy(scalar + (32 - privOctet.valueLength), bytes + privOctet.valueOffset, privOctet.valueLength);
-    return [NSData dataWithBytes:scalar length:sizeof(scalar)];
+    NSData *result = [NSData dataWithBytes:scalar length:sizeof(scalar)];
+    memset_s(scalar, sizeof(scalar), 0, sizeof(scalar));
+    return result;
 }
 
 static BOOL RLCopyDERIntegerTo32Bytes(const uint8_t *bytes,

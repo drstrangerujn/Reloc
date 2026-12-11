@@ -22,6 +22,8 @@ final class LocationRefreshPresenter: NSObject, ObservableObject {
     private var possibleObserver: NSKeyValueObservation?
     private var dismissTimer: Timer?
     private var heartbeatTimer: Timer?
+    private var autoStartTask: Task<Void, Never>?
+    private static let audioQueue = DispatchQueue(label: "app.reloc.pip.audio", qos: .userInitiated)
 
     private struct RenderCacheKey: Equatable {
         let outcome: Outcome
@@ -88,7 +90,10 @@ final class LocationRefreshPresenter: NSObject, ObservableObject {
         enqueueCurrentFrame()
         startHeartbeat()
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+        autoStartTask?.cancel()
+        autoStartTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            guard !Task.isCancelled else { return }
             self?.tryStartPiPIfDesired()
         }
     }
@@ -129,6 +134,8 @@ final class LocationRefreshPresenter: NSObject, ObservableObject {
     }
 
     func finishLocationRefresh(succeeded: Bool, message: String, headline: String? = nil) {
+        autoStartTask?.cancel()
+        autoStartTask = nil
         stopHeartbeat()
         self.outcome = succeeded ? .succeeded : .failed
         self.stepIndex = succeeded ? 3 : self.stepIndex
@@ -154,7 +161,10 @@ final class LocationRefreshPresenter: NSObject, ObservableObject {
             configureAudioSession()
             enqueueCurrentFrame()
             wantsAutoStart = true
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+            autoStartTask?.cancel()
+            autoStartTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                guard !Task.isCancelled else { return }
                 self?.tryStartPiPIfDesired()
             }
             return
@@ -177,6 +187,8 @@ final class LocationRefreshPresenter: NSObject, ObservableObject {
     }
 
     private func cleanupControllerResources(stopActivePiP: Bool) {
+        autoStartTask?.cancel()
+        autoStartTask = nil
         dismissTimer?.invalidate()
         dismissTimer = nil
         stopHeartbeat()
@@ -205,28 +217,34 @@ final class LocationRefreshPresenter: NSObject, ObservableObject {
     // MARK: - Setup & Frame Rendering
 
     private func configureAudioSession() {
-        let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
-        try? session.setActive(true)
+        Self.audioQueue.async {
+            let session = AVAudioSession.sharedInstance()
+            try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            try? session.setActive(true)
+        }
     }
 
     private func deactivateAudioSession() {
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        Self.audioQueue.async {
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
     }
 
     @discardableResult
     private func ensureControllerAttached() -> Bool {
         guard let window = Self.activeKeyWindow() else { return false }
 
-        if hostView == nil {
+        if let existing = hostView {
+            if existing.superview == nil {
+                window.addSubview(existing)
+            }
+        } else {
             let view = SampleBufferHostView(frame: CGRect(x: 16, y: 120, width: 320, height: 112))
             view.backgroundColor = .clear
             view.isUserInteractionEnabled = false
             view.alpha = 0.02 // Must stay non-zero & attached in window hierarchy for PiP eligibility
             window.addSubview(view)
             hostView = view
-        } else if hostView?.superview == nil {
-            window.addSubview(hostView!)
         }
 
         guard let displayLayer = hostView?.displayLayer else { return false }

@@ -114,6 +114,7 @@ public final class AccessoryLocationSession {
     private var microJitterEnabled = false
     private var fastBurstUntil: TimeInterval = 0
     private var pendingKalmanReset = false
+    private var pendingSteppingReset = false
     private var burstMotionPacketsRemaining = 0
     private var pendingReconnectReason: String?
     private var fallbackRealLocation: TargetLocation?
@@ -293,6 +294,7 @@ public final class AccessoryLocationSession {
     public func notifyLocationUpdated(resetKalman: Bool = true, burstSeconds: TimeInterval = 10.0) {
         stateLock.lock()
         coreLocationConfirmed = false
+        pendingSteppingReset = true
         if resetKalman {
             pendingKalmanReset = true
             burstMotionPacketsRemaining = max(burstMotionPacketsRemaining, 2)
@@ -499,9 +501,9 @@ public final class AccessoryLocationSession {
             return
         }
 
-        // Give `runOnSocket` up to 0.9s to flush degraded/void NMEA and an iAP2 RST control packet
-        // so iOS immediately detaches the external GPS accessory, then force-close as a failsafe.
-        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.9) { [weak self] in
+        // Give `runOnSocket` up to 1.1s to flush degraded/void NMEA and an iAP2 RST control packet
+        // (worst case ~0.77s) so iOS immediately detaches the external GPS accessory cleanly.
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 1.1) { [weak self] in
             guard let self else { return }
             self.stateLock.lock()
             let sameRunAndCancelled = (self.runGeneration == stopGeneration && self.cancelled)
@@ -526,6 +528,7 @@ public final class AccessoryLocationSession {
         stateLock.lock()
         cancelled = false
         pendingKalmanReset = false
+        pendingSteppingReset = false
         burstMotionPacketsRemaining = 0
         pendingReconnectReason = nil
         runGeneration &+= 1
@@ -534,6 +537,37 @@ public final class AccessoryLocationSession {
         sleepCondition.lock()
         wakeReconnectRequested = false
         sleepCondition.unlock()
+    }
+
+    private func effectiveInterval(for configuration: SessionConfiguration) -> TimeInterval {
+        if let joy = joystickDriver {
+            return joy.isActivelyMoving() ? min(configuration.intervalSeconds, 0.5) : min(configuration.intervalSeconds, 1.0)
+        }
+        if trajectoryDriver != nil {
+            return min(configuration.intervalSeconds, 1.0)
+        }
+        return configuration.intervalSeconds
+    }
+
+    @discardableResult
+    private func sendVoidLocation(
+        activeSentences: Set<UInt16>,
+        link: IAP2Link,
+        bestEffortTimeout: TimeInterval? = nil
+    ) throws -> Bool {
+        guard !activeSentences.isEmpty else { return false }
+        let voidMap = NMEAGenerator.voidLocationSentences()
+        let voidOutgoing = activeSentences.sorted().compactMap { voidMap[$0] }
+        guard !voidOutgoing.isEmpty,
+              let voidMsg = try? NMEAGenerator.locationMessage(sentences: voidOutgoing) else {
+            return false
+        }
+        if let timeout = bestEffortTimeout {
+            link.sendBestEffort(voidMsg, timeout: timeout)
+        } else {
+            try link.send(voidMsg)
+        }
+        return true
     }
 
     private func isCancelled() -> Bool {
@@ -604,6 +638,7 @@ public final class AccessoryLocationSession {
         activeSocket = socket
         coreLocationConfirmed = false
         pendingKalmanReset = false
+        pendingSteppingReset = false
         burstMotionPacketsRemaining = 0
         stateLock.unlock()
 
@@ -642,13 +677,7 @@ public final class AccessoryLocationSession {
             while !isCancelled() {
                 if let reconnectReason = consumeReconnectReason() {
                     if snapshot.authenticated {
-                        if !activeSentences.isEmpty {
-                            let voidMap = NMEAGenerator.voidLocationSentences()
-                            let voidOutgoing = activeSentences.sorted().compactMap { voidMap[$0] }
-                            if !voidOutgoing.isEmpty, let voidMsg = try? NMEAGenerator.locationMessage(sentences: voidOutgoing) {
-                                link.sendBestEffort(voidMsg, timeout: 0.2)
-                            }
-                        }
+                        _ = try? sendVoidLocation(activeSentences: activeSentences, link: link, bestEffortTimeout: 0.15)
                         link.sendReset()
                         emitEvent("iap2_link_reset_sent", details: ["reason": reconnectReason])
                         Thread.sleep(forTimeInterval: 0.05)
@@ -679,14 +708,7 @@ public final class AccessoryLocationSession {
                     if hasKalmanReset {
                         pollSlice = 0.01
                     } else {
-                        let effectiveInterval: TimeInterval
-                        if let joy = joystickDriver {
-                            effectiveInterval = joy.isActivelyMoving() ? min(configuration.intervalSeconds, 0.5) : min(configuration.intervalSeconds, 1.0)
-                        } else if trajectoryDriver != nil {
-                            effectiveInterval = min(configuration.intervalSeconds, 1.0)
-                        } else {
-                            effectiveInterval = configuration.intervalSeconds
-                        }
+                        let effectiveInterval = self.effectiveInterval(for: configuration)
                         let nextDue = activeSentences.map { id -> TimeInterval in
                             let last = lastSent[id] ?? -.infinity
                             let minReq = minIntervals[id] ?? 0.25
@@ -771,6 +793,7 @@ public final class AccessoryLocationSession {
                         lastSent.removeAll()
                         stateLock.lock()
                         pendingKalmanReset = false
+                        pendingSteppingReset = false
                         burstMotionPacketsRemaining = 0
                         stateLock.unlock()
                         triggerFastBurst(seconds: 15.0)
@@ -807,20 +830,21 @@ public final class AccessoryLocationSession {
                     stateLock.lock()
                     let shouldResetKalman = pendingKalmanReset
                     pendingKalmanReset = false
+                    let shouldResetStepping = pendingSteppingReset
+                    pendingSteppingReset = false
                     stateLock.unlock()
 
-                    if shouldResetKalman {
+                    if shouldResetKalman || shouldResetStepping {
                         if let prev = lastEmittedLocation {
                             steppingOrigin = prev
                         }
                         steppingStartUptime = nil
                         steppingTotalHops = 0
                         steppingCompleted = false
+                    }
+                    if shouldResetKalman {
                         lastSent.removeAll()
-                        let voidMap = NMEAGenerator.voidLocationSentences()
-                        let voidOutgoing = activeSentences.sorted().compactMap { voidMap[$0] }
-                        if !voidOutgoing.isEmpty, let voidMsg = try? NMEAGenerator.locationMessage(sentences: voidOutgoing) {
-                            try link.send(voidMsg)
+                        if try sendVoidLocation(activeSentences: activeSentences, link: link) {
                             emitEvent("kalman_reset_void_sent")
                             Thread.sleep(forTimeInterval: 0.05)
                         }
@@ -828,14 +852,7 @@ public final class AccessoryLocationSession {
 
                     let tickNow = Self.monotonicNow
                     let burstActive = isFastBurstActive(now: tickNow)
-                    let effectiveInterval: TimeInterval
-                    if let joy = joystickDriver {
-                        effectiveInterval = joy.isActivelyMoving() ? min(configuration.intervalSeconds, 0.5) : min(configuration.intervalSeconds, 1.0)
-                    } else if trajectoryDriver != nil {
-                        effectiveInterval = min(configuration.intervalSeconds, 1.0)
-                    } else {
-                        effectiveInterval = configuration.intervalSeconds
-                    }
+                    let effectiveInterval = self.effectiveInterval(for: configuration)
                     let due = activeSentences.sorted().filter { id in
                         let last = lastSent[id] ?? -.infinity
                         let minReq = minIntervals[id] ?? 0.25
@@ -854,10 +871,7 @@ public final class AccessoryLocationSession {
                             target = step.location
                             locationBox.set(target)
                             if step.didTeleportLap {
-                                let voidMap = NMEAGenerator.voidLocationSentences()
-                                let voidOutgoing = activeSentences.sorted().compactMap { voidMap[$0] }
-                                if !voidOutgoing.isEmpty, let voidMsg = try? NMEAGenerator.locationMessage(sentences: voidOutgoing) {
-                                    try link.send(voidMsg)
+                                if try sendVoidLocation(activeSentences: activeSentences, link: link) {
                                     Thread.sleep(forTimeInterval: 0.04)
                                 }
                             }
@@ -1039,16 +1053,13 @@ public final class AccessoryLocationSession {
                         let degradedOutgoing = activeSentences.sorted().compactMap { degradedMap[$0] }
                         if !degradedOutgoing.isEmpty,
                            let degradedMsg = try? NMEAGenerator.locationMessage(sentences: degradedOutgoing) {
-                            link.sendBestEffort(degradedMsg, timeout: 0.2)
+                            link.sendBestEffort(degradedMsg, timeout: 0.15)
                             Thread.sleep(forTimeInterval: 0.04)
                         }
                     }
 
                     // Step 2: Emit invalid/void NMEA fix (GGA quality=0 / RMC status=V).
-                    let voidMap = NMEAGenerator.voidLocationSentences()
-                    let voidOutgoing = activeSentences.sorted().compactMap { voidMap[$0] }
-                    if !voidOutgoing.isEmpty, let voidMsg = try? NMEAGenerator.locationMessage(sentences: voidOutgoing) {
-                        link.sendBestEffort(voidMsg, timeout: 0.2)
+                    if (try? sendVoidLocation(activeSentences: activeSentences, link: link, bestEffortTimeout: 0.15)) == true {
                         emitEvent("location_void_sent", details: ["sentences": activeSentences.sorted().map(Int.init)])
                         Thread.sleep(forTimeInterval: 0.04)
                     }

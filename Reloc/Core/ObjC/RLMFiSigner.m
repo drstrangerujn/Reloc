@@ -1,6 +1,8 @@
+#define __STDC_WANT_LIB_EXT1__ 1
 #import "RLMFiSigner.h"
 #import "RLASN1DER.h"
 #import <Security/Security.h>
+#include <string.h>
 
 static const NSUInteger kRLMaxIdentityBytes = 16 * 1024;
 
@@ -154,6 +156,7 @@ static NSData *RLRawRSToDER(NSData *rawRS) {
             SecKeyRef candidatePriv = SecKeyCreateWithData((__bridge CFDataRef)x963Priv,
                                                            (__bridge CFDictionaryRef)privAttrs,
                                                            &keyErr);
+            memset_s(x963Priv.mutableBytes, x963Priv.length, 0, x963Priv.length);
             if (keyErr) CFRelease(keyErr);
 
             if (candidatePriv) {

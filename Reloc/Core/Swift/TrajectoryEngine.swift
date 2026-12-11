@@ -434,6 +434,37 @@ public enum RouteGeometry {
     private static let earthRadiusMeters = 6_371_000.0
     public static let mpsToKnots = 1.9438444924406
 
+    /// Wraps any finite longitude into `[-180, 180]`.
+    public static func wrapLongitude(_ lon: Double) -> Double {
+        guard lon.isFinite else { return 0.0 }
+        if lon >= -180.0 && lon <= 180.0 { return lon }
+        var wrapped = (lon + 180.0).truncatingRemainder(dividingBy: 360.0)
+        if wrapped < 0.0 { wrapped += 360.0 }
+        return wrapped - 180.0
+    }
+
+    /// Shortest signed delta longitude `(to - from)` in `[-180, 180]`, safe across ±180°.
+    public static func deltaLongitude(from lon1: Double, to lon2: Double) -> Double {
+        guard lon1.isFinite, lon2.isFinite else { return 0.0 }
+        var d = (lon2 - lon1).truncatingRemainder(dividingBy: 360.0)
+        if d > 180.0 {
+            d -= 360.0
+        } else if d < -180.0 {
+            d += 360.0
+        }
+        return d
+    }
+
+    /// Interpolates between two `RoutePoint`s safely across the ±180° antimeridian.
+    public static func interpolatePoint(from a: RoutePoint, to b: RoutePoint, t: Double) -> RoutePoint {
+        let dLon = deltaLongitude(from: a.longitude, to: b.longitude)
+        return RoutePoint(
+            latitude: a.latitude + (b.latitude - a.latitude) * t,
+            longitude: wrapLongitude(a.longitude + dLon * t),
+            altitude: a.altitude + (b.altitude - a.altitude) * t
+        )
+    }
+
     public static func distanceMeters(from a: RoutePoint, to b: RoutePoint) -> Double {
         distanceMeters(lat1: a.latitude, lon1: a.longitude, lat2: b.latitude, lon2: b.longitude)
     }
@@ -442,22 +473,112 @@ public enum RouteGeometry {
         let rLat1 = lat1 * .pi / 180.0
         let rLat2 = lat2 * .pi / 180.0
         let dLat = (lat2 - lat1) * .pi / 180.0
-        let dLon = (lon2 - lon1) * .pi / 180.0
+        let dLon = deltaLongitude(from: lon1, to: lon2) * .pi / 180.0
         let sinHalfLat = sin(dLat * 0.5)
         let sinHalfLon = sin(dLon * 0.5)
         let h = sinHalfLat * sinHalfLat + cos(rLat1) * cos(rLat2) * sinHalfLon * sinHalfLon
         return 2.0 * earthRadiusMeters * asin(min(1.0, sqrt(max(0.0, h))))
     }
 
-    /// Initial forward true bearing in degrees [0, 360).
+    /// Initial forward true bearing in degrees `[0, 360)`.
     public static func bearingDegrees(from a: RoutePoint, to b: RoutePoint) -> Double {
-        let lat1 = a.latitude * .pi / 180.0
-        let lat2 = b.latitude * .pi / 180.0
-        let dLon = (b.longitude - a.longitude) * .pi / 180.0
-        let y = sin(dLon) * cos(lat2)
-        let x = cos(lat1) * sin(lat2) - sin(lat1) * cos(lat2) * cos(dLon)
+        bearingDegrees(lat1: a.latitude, lon1: a.longitude, lat2: b.latitude, lon2: b.longitude)
+    }
+
+    /// Initial forward true bearing in degrees `[0, 360)` from raw coordinates.
+    public static func bearingDegrees(lat1: Double, lon1: Double, lat2: Double, lon2: Double) -> Double {
+        let rLat1 = lat1 * .pi / 180.0
+        let rLat2 = lat2 * .pi / 180.0
+        let dLon = deltaLongitude(from: lon1, to: lon2) * .pi / 180.0
+        let y = sin(dLon) * cos(rLat2)
+        let x = cos(rLat1) * sin(rLat2) - sin(rLat1) * cos(rLat2) * cos(dLon)
         let deg = atan2(y, x) * 180.0 / .pi
-        return (deg + 360.0).truncatingRemainder(dividingBy: 360.0)
+        return ((deg.truncatingRemainder(dividingBy: 360.0)) + 360.0).truncatingRemainder(dividingBy: 360.0)
+    }
+
+    /// Geodesic perpendicular distance from `point` to segment `(segmentStart, segmentEnd)` in meters.
+    public static func perpendicularDistanceMeters(
+        point p: RoutePoint,
+        segmentStart a: RoutePoint,
+        segmentEnd b: RoutePoint
+    ) -> Double {
+        let refLatRad = ((a.latitude + b.latitude) * 0.5) * .pi / 180.0
+        let metersPerLat = 111_320.0
+        let metersPerLon = max(1.0, 111_320.0 * cos(refLatRad))
+
+        let bx = deltaLongitude(from: a.longitude, to: b.longitude) * metersPerLon
+        let by = (b.latitude - a.latitude) * metersPerLat
+        let px = deltaLongitude(from: a.longitude, to: p.longitude) * metersPerLon
+        let py = (p.latitude - a.latitude) * metersPerLat
+
+        let lenSq = bx * bx + by * by
+        if lenSq < 1e-6 {
+            return hypot(px, py)
+        }
+        let t = min(1.0, max(0.0, (px * bx + py * by) / lenSq))
+        return hypot(px - t * bx, py - t * by)
+    }
+
+    /// Geodesic Douglas-Peucker simplification (local equirectangular projection in meters).
+    public static func douglasPeucker(_ points: [RoutePoint], epsilonMeters: Double) -> [RoutePoint] {
+        guard points.count >= 3, epsilonMeters > 0 else { return points }
+        var keep = [Bool](repeating: false, count: points.count)
+        keep[0] = true
+        keep[points.count - 1] = true
+
+        var stack: [(Int, Int)] = [(0, points.count - 1)]
+        while let (startIdx, endIdx) = stack.popLast() {
+            guard endIdx - startIdx >= 2 else { continue }
+            let a = points[startIdx]
+            let b = points[endIdx]
+            var maxDist = -1.0
+            var splitIdx = -1
+            for i in (startIdx + 1)..<endIdx {
+                let d = perpendicularDistanceMeters(point: points[i], segmentStart: a, segmentEnd: b)
+                if d > maxDist {
+                    maxDist = d
+                    splitIdx = i
+                }
+            }
+            if maxDist > epsilonMeters, splitIdx > startIdx {
+                keep[splitIdx] = true
+                stack.append((startIdx, splitIdx))
+                stack.append((splitIdx, endIdx))
+            }
+        }
+
+        var result: [RoutePoint] = []
+        result.reserveCapacity(points.count)
+        for i in points.indices where keep[i] {
+            result.append(points[i])
+        }
+        return result
+    }
+
+    /// Simplifies a polyline using adaptive Douglas-Peucker passes until it fits within `maxVertices`.
+    public static func simplifyToMaxVertices(
+        _ points: [RoutePoint],
+        toleranceMeters: Double,
+        maxVertices: Int
+    ) -> [RoutePoint] {
+        guard points.count > maxVertices, maxVertices >= 2 else { return points }
+        var tol = max(0.1, toleranceMeters)
+        var simplified = points
+        for _ in 0..<6 {
+            simplified = douglasPeucker(simplified, epsilonMeters: tol)
+            if simplified.count <= maxVertices {
+                return simplified
+            }
+            tol *= 1.8
+        }
+        let step = Double(simplified.count - 1) / Double(maxVertices - 1)
+        var out: [RoutePoint] = []
+        out.reserveCapacity(maxVertices)
+        for i in 0..<(maxVertices - 1) {
+            out.append(simplified[Int((Double(i) * step).rounded())])
+        }
+        out.append(simplified[simplified.count - 1])
+        return out
     }
 
     /// Minimal angular deflection between two bearings in degrees [0, 180].
@@ -518,11 +639,7 @@ public enum RouteGeometry {
             let seg = distanceMeters(from: a, to: b)
             if accum + seg >= targetDist {
                 let frac = seg > 1e-6 ? min(1.0, max(0.0, (targetDist - accum) / seg)) : 0.0
-                return RoutePoint(
-                    latitude: a.latitude + (b.latitude - a.latitude) * frac,
-                    longitude: a.longitude + (b.longitude - a.longitude) * frac,
-                    altitude: a.altitude + (b.altitude - a.altitude) * frac
-                )
+                return interpolatePoint(from: a, to: b, t: frac)
             }
             accum += seg
         }
@@ -936,7 +1053,7 @@ public enum FreehandRouteProcessor {
         // zigzags while faithfully preserving real curves and track geometry.
         let simplifiedDist = RouteGeometry.totalDistance(of: working)
         let dpEpsilon = min(5.0, max(2.2, simplifiedDist * 0.006))
-        let simplified = douglasPeucker(working, epsilonMeters: dpEpsilon)
+        let simplified = RouteGeometry.douglasPeucker(working, epsilonMeters: dpEpsilon)
         let baseCleaned = simplified.count >= 2 ? simplified : working
 
         let shouldClose = detectedLoop || preferredLoopMode == .loop
@@ -1018,7 +1135,7 @@ public enum FreehandRouteProcessor {
         // 2. Simplify only the newly drawn segment so prior segments stay faithful.
         let dpEpsilon = min(5.0, max(2.2, newSegmentDist * 0.006))
         let simplifiedNew = dedupedNew.count >= 3
-            ? douglasPeucker(dedupedNew, epsilonMeters: dpEpsilon)
+            ? RouteGeometry.douglasPeucker(dedupedNew, epsilonMeters: dpEpsilon)
             : dedupedNew
         let cleanedNew = simplifiedNew.isEmpty ? dedupedNew : simplifiedNew
 
@@ -1029,11 +1146,7 @@ public enum FreehandRouteProcessor {
             let steps = max(2, min(12, Int(ceil(joinGap / 14.0))))
             for i in 1..<steps {
                 let t = Double(i) / Double(steps)
-                combined.append(RoutePoint(
-                    latitude: anchorTail.latitude + (cleanedNew[0].latitude - anchorTail.latitude) * t,
-                    longitude: anchorTail.longitude + (cleanedNew[0].longitude - anchorTail.longitude) * t,
-                    altitude: anchorTail.altitude + (cleanedNew[0].altitude - anchorTail.altitude) * t
-                ))
+                combined.append(RouteGeometry.interpolatePoint(from: anchorTail, to: cleanedNew[0], t: t))
             }
         }
         let appendedStartIdx = combined.count
@@ -1116,11 +1229,7 @@ public enum FreehandRouteProcessor {
             let steps = max(2, min(12, Int(ceil(closingGap / 14.0))))
             for i in 1..<steps {
                 let t = Double(i) / Double(steps)
-                ring.append(RoutePoint(
-                    latitude: last.latitude + (first.latitude - last.latitude) * t,
-                    longitude: last.longitude + (first.longitude - last.longitude) * t,
-                    altitude: last.altitude + (first.altitude - last.altitude) * t
-                ))
+                ring.append(RouteGeometry.interpolatePoint(from: last, to: first, t: t))
             }
         }
 
@@ -1137,6 +1246,16 @@ public enum FreehandRouteProcessor {
     /// so hand-drawn tracks have silky-smooth heading transitions without shrinkage.
     private static func gaussianSmooth(_ points: [RoutePoint], closed: Bool, passes: Int) -> [RoutePoint] {
         guard passes > 0 else { return points }
+        @inline(__always)
+        func smoothedSample(prev: RoutePoint, curr: RoutePoint, nxt: RoutePoint) -> RoutePoint {
+            let dPrev = RouteGeometry.deltaLongitude(from: curr.longitude, to: prev.longitude)
+            let dNxt = RouteGeometry.deltaLongitude(from: curr.longitude, to: nxt.longitude)
+            return RoutePoint(
+                latitude: 0.25 * prev.latitude + 0.50 * curr.latitude + 0.25 * nxt.latitude,
+                longitude: RouteGeometry.wrapLongitude(curr.longitude + 0.25 * dPrev + 0.25 * dNxt),
+                altitude: 0.25 * prev.altitude + 0.50 * curr.altitude + 0.25 * nxt.altitude
+            )
+        }
         if closed {
             guard points.count >= 5 else { return points }
             var ring = Array(points.dropLast()) // strip duplicate closing endpoint
@@ -1144,14 +1263,7 @@ public enum FreehandRouteProcessor {
             for _ in 0..<passes {
                 var next = ring
                 for i in 0..<n {
-                    let prev = ring[(i - 1 + n) % n]
-                    let curr = ring[i]
-                    let nxt = ring[(i + 1) % n]
-                    next[i] = RoutePoint(
-                        latitude: 0.25 * prev.latitude + 0.50 * curr.latitude + 0.25 * nxt.latitude,
-                        longitude: 0.25 * prev.longitude + 0.50 * curr.longitude + 0.25 * nxt.longitude,
-                        altitude: 0.25 * prev.altitude + 0.50 * curr.altitude + 0.25 * nxt.altitude
-                    )
+                    next[i] = smoothedSample(prev: ring[(i - 1 + n) % n], curr: ring[i], nxt: ring[(i + 1) % n])
                 }
                 ring = next
             }
@@ -1164,83 +1276,12 @@ public enum FreehandRouteProcessor {
             for _ in 0..<passes {
                 var next = current
                 for i in 1..<(n - 1) {
-                    let prev = current[i - 1]
-                    let curr = current[i]
-                    let nxt = current[i + 1]
-                    next[i] = RoutePoint(
-                        latitude: 0.25 * prev.latitude + 0.50 * curr.latitude + 0.25 * nxt.latitude,
-                        longitude: 0.25 * prev.longitude + 0.50 * curr.longitude + 0.25 * nxt.longitude,
-                        altitude: 0.25 * prev.altitude + 0.50 * curr.altitude + 0.25 * nxt.altitude
-                    )
+                    next[i] = smoothedSample(prev: current[i - 1], curr: current[i], nxt: current[i + 1])
                 }
                 current = next
             }
             return current
         }
-    }
-
-    /// Geodesic Douglas-Peucker simplification (local equirectangular projection in meters).
-    private static func douglasPeucker(_ points: [RoutePoint], epsilonMeters: Double) -> [RoutePoint] {
-        guard points.count >= 3, epsilonMeters > 0 else { return points }
-        var keep = [Bool](repeating: false, count: points.count)
-        keep[0] = true
-        keep[points.count - 1] = true
-
-        var stack: [(Int, Int)] = [(0, points.count - 1)]
-        while let (startIdx, endIdx) = stack.popLast() {
-            guard endIdx - startIdx >= 2 else { continue }
-            let a = points[startIdx]
-            let b = points[endIdx]
-            var maxDist = -1.0
-            var splitIdx = -1
-            for i in (startIdx + 1)..<endIdx {
-                let d = perpendicularDistanceMeters(point: points[i], segmentStart: a, segmentEnd: b)
-                if d > maxDist {
-                    maxDist = d
-                    splitIdx = i
-                }
-            }
-            if maxDist > epsilonMeters, splitIdx > startIdx {
-                keep[splitIdx] = true
-                stack.append((startIdx, splitIdx))
-                stack.append((splitIdx, endIdx))
-            }
-        }
-
-        var result: [RoutePoint] = []
-        result.reserveCapacity(points.count)
-        for i in points.indices where keep[i] {
-            result.append(points[i])
-        }
-        return result
-    }
-
-    private static func perpendicularDistanceMeters(
-        point p: RoutePoint,
-        segmentStart a: RoutePoint,
-        segmentEnd b: RoutePoint
-    ) -> Double {
-        let refLatRad = ((a.latitude + b.latitude) * 0.5) * .pi / 180.0
-        let metersPerLat = 111_320.0
-        let metersPerLon = max(1.0, 111_320.0 * cos(refLatRad))
-
-        let ax = 0.0
-        let ay = 0.0
-        let bx = (b.longitude - a.longitude) * metersPerLon
-        let by = (b.latitude - a.latitude) * metersPerLat
-        let px = (p.longitude - a.longitude) * metersPerLon
-        let py = (p.latitude - a.latitude) * metersPerLat
-
-        let dx = bx - ax
-        let dy = by - ay
-        let lenSq = dx * dx + dy * dy
-        if lenSq < 1e-6 {
-            return hypot(px, py)
-        }
-        let t = min(1.0, max(0.0, (px * dx + py * dy) / lenSq))
-        let projX = ax + t * dx
-        let projY = ay + t * dy
-        return hypot(px - projX, py - projY)
     }
 
     private static func smoothOpenPolyline(_ points: [RoutePoint], passes: Int) -> [RoutePoint] {
@@ -1253,16 +1294,8 @@ public enum FreehandRouteProcessor {
             for i in 0..<(current.count - 1) {
                 let a = current[i]
                 let b = current[i + 1]
-                let q = RoutePoint(
-                    latitude: 0.75 * a.latitude + 0.25 * b.latitude,
-                    longitude: 0.75 * a.longitude + 0.25 * b.longitude,
-                    altitude: 0.75 * a.altitude + 0.25 * b.altitude
-                )
-                let r = RoutePoint(
-                    latitude: 0.25 * a.latitude + 0.75 * b.latitude,
-                    longitude: 0.25 * a.longitude + 0.75 * b.longitude,
-                    altitude: 0.25 * a.altitude + 0.75 * b.altitude
-                )
+                let q = RouteGeometry.interpolatePoint(from: a, to: b, t: 0.25)
+                let r = RouteGeometry.interpolatePoint(from: a, to: b, t: 0.75)
                 if let prev = next.last, RouteGeometry.distanceMeters(from: prev, to: q) >= 0.8 {
                     next.append(q)
                 }
@@ -1294,16 +1327,8 @@ public enum FreehandRouteProcessor {
             for i in 0..<count {
                 let a = current[i]
                 let b = current[(i + 1) % count]
-                let q = RoutePoint(
-                    latitude: 0.75 * a.latitude + 0.25 * b.latitude,
-                    longitude: 0.75 * a.longitude + 0.25 * b.longitude,
-                    altitude: 0.75 * a.altitude + 0.25 * b.altitude
-                )
-                let r = RoutePoint(
-                    latitude: 0.25 * a.latitude + 0.75 * b.latitude,
-                    longitude: 0.25 * a.longitude + 0.75 * b.longitude,
-                    altitude: 0.25 * a.altitude + 0.75 * b.altitude
-                )
+                let q = RouteGeometry.interpolatePoint(from: a, to: b, t: 0.25)
+                let r = RouteGeometry.interpolatePoint(from: a, to: b, t: 0.75)
                 if let prev = next.last {
                     if RouteGeometry.distanceMeters(from: prev, to: q) >= 0.8 {
                         next.append(q)
@@ -1356,11 +1381,7 @@ public enum FreehandRouteProcessor {
             let frac = segLen > 1e-6 ? min(1.0, max(0.0, (targetDist - segStartDist) / segLen)) : 0.0
             let a = points[segIdx]
             let b = points[segIdx + 1]
-            resampled.append(RoutePoint(
-                latitude: a.latitude + (b.latitude - a.latitude) * frac,
-                longitude: a.longitude + (b.longitude - a.longitude) * frac,
-                altitude: a.altitude + (b.altitude - a.altitude) * frac
-            ))
+            resampled.append(RouteGeometry.interpolatePoint(from: a, to: b, t: frac))
         }
 
         if closed {
@@ -1506,10 +1527,11 @@ public final class TrajectoryDriver: @unchecked Sendable {
         let frac = segLen > 1e-6 ? min(1.0, max(0.0, (startDist - cumulative[segIdx]) / segLen)) : 0.0
         let a = cleaned[segIdx]
         let b = cleaned[segIdx + 1]
+        let initPt = RouteGeometry.interpolatePoint(from: a, to: b, t: frac)
         self.lastEmittedLocation = TargetLocation(
-            latitude: a.latitude + (b.latitude - a.latitude) * frac,
-            longitude: a.longitude + (b.longitude - a.longitude) * frac,
-            altitude: a.altitude + (b.altitude - a.altitude) * frac,
+            latitude: initPt.latitude,
+            longitude: initPt.longitude,
+            altitude: initPt.altitude,
             speedKnots: 0.0,
             courseDegrees: 0.0
         )
@@ -1757,6 +1779,17 @@ public final class TrajectoryDriver: @unchecked Sendable {
                                     didTeleportLap = true
                                     currentSpeedMps *= 0.5
                                 }
+                                if totalDistanceMeters > 1e-6 && remainingStep >= totalDistanceMeters {
+                                    let rawFullLaps = Int(floor(remainingStep / totalDistanceMeters))
+                                    let allowedExtra = targetLaps.map { max(0, $0 - lapCount) } ?? rawFullLaps
+                                    let skipLaps = min(rawFullLaps, allowedExtra)
+                                    if skipLaps > 0 {
+                                        let skippedMeters = Double(skipLaps) * totalDistanceMeters
+                                        remainingStep -= skippedMeters
+                                        actualMovedMeters += skippedMeters
+                                        lapCount += skipLaps
+                                    }
+                                }
                             }
                         }
                     }
@@ -1786,6 +1819,18 @@ public final class TrajectoryDriver: @unchecked Sendable {
                             isReversing = false
                             lapCount += 1
                             currentSpeedMps *= 0.45
+                            let cycleLen = 2.0 * totalDistanceMeters
+                            if loopMode == .roundTrip && totalDistanceMeters > 1e-6 && remainingStep >= cycleLen {
+                                let rawFullCycles = Int(floor(remainingStep / cycleLen))
+                                let allowedExtra = targetLaps.map { max(0, $0 - lapCount) } ?? rawFullCycles
+                                let skipCycles = min(rawFullCycles, allowedExtra)
+                                if skipCycles > 0 {
+                                    let skippedMeters = Double(skipCycles) * cycleLen
+                                    remainingStep -= skippedMeters
+                                    actualMovedMeters += skippedMeters
+                                    lapCount += skipCycles
+                                }
+                            }
                         }
                     }
                 }
@@ -1916,49 +1961,90 @@ public final class TrajectoryDriver: @unchecked Sendable {
         return max(0.35, baseSpeedMps * factor)
     }
 
+    @inline(__always)
+    private static func turnMultiplier(
+        angle: Double,
+        distAhead: Double,
+        lookAhead: Double,
+        floorFactor: Double
+    ) -> Double {
+        let proximity = 1.0 - max(0.0, distAhead) / lookAhead
+        let severity = min(1.0, (angle - 18.0) / 77.0) // 18° -> 0, 95°+ -> 1
+        return 1.0 - (1.0 - floorFactor) * severity * (0.45 + 0.55 * proximity)
+    }
+
+    private func lowerBoundIndex(forDistance target: Double) -> Int {
+        var lo = 0
+        var hi = cumulativeDistances.count
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if cumulativeDistances[mid] < target {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        return lo
+    }
+
     private func upcomingTurnSpeedFactorLocked(lookAheadMeters: Double) -> Double {
         let floorFactor = preset.sharpTurnSpeedFactor
         var minFactor = 1.0
+        let upperLimit = points.count - 1
 
         if !isReversing {
             let windowEnd = distanceAlongPath + lookAheadMeters
-            for idx in 1..<(points.count - 1) {
+            var idx = max(1, lowerBoundIndex(forDistance: distanceAlongPath - 3.0))
+            while idx < upperLimit {
                 let d = cumulativeDistances[idx]
-                if d < distanceAlongPath - 3.0 { continue }
                 if d > windowEnd { break }
                 let angle = vertexTurnAngles[idx]
-                if angle <= 18.0 { continue }
-                let proximity = 1.0 - max(0.0, d - distanceAlongPath) / lookAheadMeters
-                let severity = min(1.0, (angle - 18.0) / 77.0) // 18° -> 0, 95°+ -> 1
-                let turnMult = 1.0 - (1.0 - floorFactor) * severity * (0.45 + 0.55 * proximity)
-                minFactor = min(minFactor, turnMult)
+                if angle > 18.0 {
+                    minFactor = min(minFactor, Self.turnMultiplier(
+                        angle: angle,
+                        distAhead: d - distanceAlongPath,
+                        lookAhead: lookAheadMeters,
+                        floorFactor: floorFactor
+                    ))
+                }
+                idx += 1
             }
             if loopMode == .loop && isClosedCircuit && windowEnd > totalDistanceMeters {
                 let wrapOverflow = windowEnd - totalDistanceMeters
-                for idx in 0..<(points.count - 1) {
-                    let dWrapped = cumulativeDistances[idx]
+                var wrapIdx = 0
+                while wrapIdx < upperLimit {
+                    let dWrapped = cumulativeDistances[wrapIdx]
                     if dWrapped > wrapOverflow { break }
-                    let angle = vertexTurnAngles[idx]
-                    if angle <= 18.0 { continue }
-                    let distAhead = (totalDistanceMeters - distanceAlongPath) + dWrapped
-                    let proximity = 1.0 - max(0.0, distAhead) / lookAheadMeters
-                    let severity = min(1.0, (angle - 18.0) / 77.0)
-                    let turnMult = 1.0 - (1.0 - floorFactor) * severity * (0.45 + 0.55 * proximity)
-                    minFactor = min(minFactor, turnMult)
+                    let angle = vertexTurnAngles[wrapIdx]
+                    if angle > 18.0 {
+                        let distAhead = (totalDistanceMeters - distanceAlongPath) + dWrapped
+                        minFactor = min(minFactor, Self.turnMultiplier(
+                            angle: angle,
+                            distAhead: distAhead,
+                            lookAhead: lookAheadMeters,
+                            floorFactor: floorFactor
+                        ))
+                    }
+                    wrapIdx += 1
                 }
             }
         } else {
             let windowStart = distanceAlongPath - lookAheadMeters
-            for idx in stride(from: points.count - 2, through: 1, by: -1) {
+            let windowEnd = distanceAlongPath + 3.0
+            var idx = max(1, lowerBoundIndex(forDistance: windowStart))
+            while idx < upperLimit {
                 let d = cumulativeDistances[idx]
-                if d > distanceAlongPath + 3.0 { continue }
-                if d < windowStart { break }
+                if d > windowEnd { break }
                 let angle = vertexTurnAngles[idx]
-                if angle <= 18.0 { continue }
-                let proximity = 1.0 - max(0.0, distanceAlongPath - d) / lookAheadMeters
-                let severity = min(1.0, (angle - 18.0) / 77.0)
-                let turnMult = 1.0 - (1.0 - floorFactor) * severity * (0.45 + 0.55 * proximity)
-                minFactor = min(minFactor, turnMult)
+                if angle > 18.0 {
+                    minFactor = min(minFactor, Self.turnMultiplier(
+                        angle: angle,
+                        distAhead: distanceAlongPath - d,
+                        lookAhead: lookAheadMeters,
+                        floorFactor: floorFactor
+                    ))
+                }
+                idx += 1
             }
         }
         return minFactor
@@ -1989,12 +2075,10 @@ public final class TrajectoryDriver: @unchecked Sendable {
 
         let a = points[segIdx]
         let b = points[segIdx + 1]
-        let lat = a.latitude + (b.latitude - a.latitude) * t
-        let lon = a.longitude + (b.longitude - a.longitude) * t
-        let alt = a.altitude + (b.altitude - a.altitude) * t
+        let pt = RouteGeometry.interpolatePoint(from: a, to: b, t: t)
         let forwardBearing = segmentBearings[segIdx]
         let bearing = reversing ? (forwardBearing + 180.0).truncatingRemainder(dividingBy: 360.0) : forwardBearing
-        return (lat, lon, alt, bearing)
+        return (pt.latitude, pt.longitude, pt.altitude, bearing)
     }
 
     private func makeProgressLocked(location: TargetLocation, bearing: Double) -> TrajectoryProgress {

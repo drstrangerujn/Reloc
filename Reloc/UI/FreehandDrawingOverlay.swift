@@ -322,7 +322,19 @@ final class FreehandDrawingOverlayView: UIView, UIGestureRecognizerDelegate {
         refreshAnchorOverlay()
     }
 
+    private static func coordinatesEqual(_ a: CLLocationCoordinate2D?, _ b: CLLocationCoordinate2D?) -> Bool {
+        switch (a, b) {
+        case (nil, nil): return true
+        case (let lhs?, let rhs?): return lhs.latitude == rhs.latitude && lhs.longitude == rhs.longitude
+        default: return false
+        }
+    }
+
     func setContinuationEndpoints(head: CLLocationCoordinate2D?, tail: CLLocationCoordinate2D?) {
+        guard !Self.coordinatesEqual(continuationHeadCoordinate, head)
+            || !Self.coordinatesEqual(continuationTailCoordinate, tail) else {
+            return
+        }
         continuationHeadCoordinate = head
         continuationTailCoordinate = tail
         refreshAnchorOverlay()

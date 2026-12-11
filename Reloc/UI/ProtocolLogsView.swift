@@ -4,6 +4,7 @@ import UIKit
 struct ProtocolLogsView: View {
     @ObservedObject var viewModel: RelocViewModel
     @ObservedObject private var monitor: LiveCoreLocationMonitor
+    @ObservedObject private var logStore: ProtocolLogStore
     @State private var filterText = ""
     @State private var categoryFilter: LogCategory = .all
     @State private var copiedBanner = false
@@ -28,6 +29,7 @@ struct ProtocolLogsView: View {
     init(viewModel: RelocViewModel) {
         self.viewModel = viewModel
         self._monitor = ObservedObject(wrappedValue: viewModel.coreLocation)
+        self._logStore = ObservedObject(wrappedValue: viewModel.logStore)
     }
 
     private static let timeFormatter: DateFormatter = {
@@ -41,9 +43,9 @@ struct ProtocolLogsView: View {
         let base: [ProtocolEvent]
         switch categoryFilter {
         case .all:
-            base = viewModel.events
+            base = logStore.events
         case .nmea:
-            base = viewModel.events.filter {
+            base = logStore.events.filter {
                 $0.name.localizedCaseInsensitiveContains("location")
                     || $0.name.localizedCaseInsensitiveContains("nmea")
                     || $0.detail.localizedCaseInsensitiveContains("GP")
@@ -51,7 +53,7 @@ struct ProtocolLogsView: View {
                     || $0.detail.localizedCaseInsensitiveContains("FFFB")
             }
         case .errors:
-            base = viewModel.events.filter(\.isError)
+            base = logStore.events.filter(\.isError)
         }
 
         let q = filterText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -220,14 +222,14 @@ struct ProtocolLogsView: View {
                     } label: {
                         Image(systemName: copiedBanner ? "checkmark" : "doc.on.doc")
                     }
-                    .disabled(viewModel.events.isEmpty)
+                    .disabled(logStore.events.isEmpty)
 
                     Button(role: .destructive) {
                         viewModel.clearLogs()
                     } label: {
                         Image(systemName: "trash")
                     }
-                    .disabled(viewModel.events.isEmpty)
+                    .disabled(logStore.events.isEmpty)
                 }
             }
             .sheet(item: $sharedDiagItem) { item in

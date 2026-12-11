@@ -303,7 +303,7 @@ public final class RelocViewModel: ObservableObject {
     @Published public var realLocationRestoredNotice = false
     @Published public private(set) var locationAuthorizationStatus: CLAuthorizationStatus = .notDetermined
     @Published public private(set) var isLocationReducedAccuracy = false
-    @Published public var events: [ProtocolEvent] = []
+    public let logStore = ProtocolLogStore()
     @Published public var alertMessage: String?
     @Published public private(set) var isScreeningEarlyWarning: Bool = false
     @Published public private(set) var screeningEarlyWarningDetail: String?
@@ -519,17 +519,7 @@ public final class RelocViewModel: ObservableObject {
         }
 
         self.keepAlive.onDiagnostic = { [weak self] event, details in
-            guard let self else { return }
-            var payload = details
-            payload["event"] = event
-            let detailText: String
-            if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]),
-               let str = String(data: data, encoding: .utf8) {
-                detailText = str
-            } else {
-                detailText = "{\"event\":\"\(event)\"}"
-            }
-            self.appendEvent(ProtocolEvent(name: event, detail: detailText))
+            self?.logStore.appendDiagnostic(event: event, details: details)
         }
 
         self.keepAlive.onLocationUpdate = { [weak self] loc in
@@ -586,10 +576,7 @@ public final class RelocViewModel: ObservableObject {
     }
 
     private func appendEvent(_ event: ProtocolEvent) {
-        events.append(event)
-        if events.count > 500 {
-            events.removeFirst(events.count - 500)
-        }
+        logStore.append(event)
     }
 
     private func scheduleSpeedPersistence() {
@@ -3325,12 +3312,11 @@ public final class RelocViewModel: ObservableObject {
     }
 
     public func clearLogs() {
-        events.removeAll()
+        logStore.clear()
     }
 
     public func exportedLogsText() -> String {
-        let formatter = ISO8601DateFormatter()
-        return events.map { "[\(formatter.string(from: $0.timestamp))] \($0.detail)" }.joined(separator: "\n")
+        logStore.exportedText()
     }
 
     // MARK: - Shortcuts (App Intents) & URL Scheme Helpers
@@ -3740,7 +3726,7 @@ public final class RelocViewModel: ObservableObject {
             injectionPhase: String(describing: injectionPhase),
             isAccessoryLocationConfirmed: isAccessoryLocationConfirmed
         )
-        let recent = events.suffix(200).map {
+        let recent = logStore.recentEvents(limit: 200).map {
             DiagnosticEventRecord(timestamp: $0.timestamp, name: $0.name, detail: $0.detail, isError: $0.isError)
         }
         let bundle = RelocDiagnosticBundle(
@@ -3759,19 +3745,21 @@ public final class RelocViewModel: ObservableObject {
         encoder.dateEncodingStrategy = .iso8601
         let data = try encoder.encode(bundle)
 
-        let df = DateFormatter()
-        df.locale = Locale(identifier: "en_US_POSIX")
-        df.dateFormat = "yyyyMMdd_HHmmss"
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("RelocDiagnostics", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let fileURL = dir.appendingPathComponent("Reloc_Diag_\(df.string(from: Date())).json")
+        let fileURL = dir.appendingPathComponent("Reloc_Diag_\(Self.diagFilenameFormatter.string(from: Date())).json")
         try data.write(to: fileURL, options: .atomic)
         return fileURL
     }
 
+    private static let diagFilenameFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.dateFormat = "yyyyMMdd_HHmmss"
+        return df
+    }()
+
     private static func escapeJSON(_ s: String) -> String {
-        s.replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
-            .replacingOccurrences(of: "\n", with: "\\n")
+        ProtocolLogStore.escapeJSON(s)
     }
 }
