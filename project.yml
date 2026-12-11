@@ -40,9 +40,9 @@ targets:
     info:
       path: Reloc/Info.plist
       properties:
-        CFBundleDisplayName: Reloc Pro
-        CFBundleShortVersionString: "2.0.0"
-        CFBundleVersion: "9"
+        CFBundleDisplayName: Field
+        CFBundleShortVersionString: "2.0.1"
+        CFBundleVersion: "10"
         LSRequiresIPhoneOS: true
         LSSupportsOpeningDocumentsInPlace: false
         UIFileSharingEnabled: false
@@ -58,8 +58,8 @@ targets:
           - UIInterfaceOrientationPortraitUpsideDown
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
-        NSLocationWhenInUseUsageDescription: Used during location injection to keep Reloc running in the background and trigger system Location Services subscription.
-        NSLocationAlwaysAndWhenInUseUsageDescription: Used during location injection to keep Reloc active in the background and prevent system suspension from dropping the simulated location.
+        NSLocationWhenInUseUsageDescription: Used during location injection to keep Field running in the background and trigger system Location Services subscription.
+        NSLocationAlwaysAndWhenInUseUsageDescription: Used during location injection to keep Field active in the background and prevent system suspension from dropping the simulated location.
         NSLocalNetworkUsageDescription: Connects to local Surge HTTP API (127.0.0.1) to toggle anti-snapback rules and flush Apple location connections.
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
@@ -71,6 +71,7 @@ targets:
         CFBundleURLTypes:
           - CFBundleURLName: app.xavierlab.reloc
             CFBundleURLSchemes:
+              - field
               - relocpro
               - reloc
         CFBundleDocumentTypes:

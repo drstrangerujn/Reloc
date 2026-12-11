@@ -63,11 +63,11 @@ public struct AccessoryIdentityProfile: Equatable, Sendable {
         let serial = "RL" + hex
         let suffix = String(serial.suffix(4))
         return AccessoryIdentityProfile(
-            name: "Reloc GPS \(suffix)",
+            name: "Field GPS \(suffix)",
             model: "Loc1,1",
-            manufacturer: "Reloc Pro",
+            manufacturer: "Field",
             serialNumber: serial,
-            firmwareVersion: "2.0.0",
+            firmwareVersion: "2.0.1",
             hardwareVersion: "1.0"
         )
     }

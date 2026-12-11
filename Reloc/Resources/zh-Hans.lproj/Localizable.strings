@@ -53,7 +53,7 @@
 "settings.background_mode.always" = "原生定位保活已就绪（无音频占用）";
 "settings.background_mode.upgrade_hint" = "建议将定位权限设为「始终」以提升锁屏长时稳定性";
 "settings.background_mode.action" = "去设置";
-"settings.background_mode.footer" = "已移除常驻静默音频保活，全程仅使用系统原生定位后台模式运行，零音频冲突、更低功耗；长时间锁屏挂机建议在系统设置中将 Reloc 定位权限设为「始终」。";
+"settings.background_mode.footer" = "已移除常驻静默音频保活，全程仅使用系统原生定位后台模式运行，零音频冲突、更低功耗；长时间锁屏挂机建议在系统设置中将 Field 定位权限设为「始终」。";
 "settings.section.appearance" = "地图与外观";
 "settings.appearance" = "外观主题";
 "settings.language" = "应用语言";
@@ -67,7 +67,7 @@
 "settings.shortcuts.open_app" = "打开 Apple「快捷指令」";
 "settings.shortcuts.copy_prefs_title" = "复制系统定位页直达链接";
 "settings.shortcuts.copied" = "已复制";
-"settings.shortcuts.footer" = "在「快捷指令」App 搜索 Reloc 即可添加以上两个指令；若需在快捷指令里自行拼接跳转，可在「开始虚拟定位」后接「打开 URL」并传入 prefs:root=Privacy&path=LOCATION。";
+"settings.shortcuts.footer" = "在「快捷指令」App 搜索 Field 即可添加以上两个指令；若需在快捷指令里自行拼接跳转，可在「开始虚拟定位」后接「打开 URL」并传入 prefs:root=Privacy&path=LOCATION。";
 
 /* Map Picker */
 "map.search.placeholder" = "搜索地点或输入 纬度, 经度";
@@ -288,7 +288,7 @@
 "logs.telemetry.hint" = "点击右上角「开始实测」，即可实时查看 iOS sourceInformation 中的软件模拟与外设定位标记。";
 
 /* PiP Location Refresh Guide */
-"pip.header" = "Reloc · 一键触发定位";
+"pip.header" = "Field · 一键触发定位";
 "pip.step_badge" = "步骤 %d/3 · 实时监测";
 "pip.preparing.headline" = "准备刷新定位服务…";
 "pip.preparing.subtitle" = "请按浮窗指引关闭再开启定位服务";
@@ -301,7 +301,7 @@
 "pip.step2.restore.headline" = "② 正在清空外设残留缓存";
 "pip.step2.subtitle" = "请保持「定位服务」关闭，等待倒计时结束";
 "pip.step3.enable.headline" = "③ 请重新打开「定位服务」";
-"pip.step3.enable.subtitle" = "打开开关后 Reloc 将自动 100% 锁定外设 GPS";
+"pip.step3.enable.subtitle" = "打开开关后 Field 将自动 100% 锁定外设 GPS";
 "pip.step3.restore.subtitle" = "打开开关后将立即切回本机真实 GPS";
 "pip.step3.reopened.headline" = "③ 系统已重新打开定位服务";
 "pip.step3.reopened.subtitle" = "正在极速锁定外设 GPS，请稍候 1–2 秒…";
@@ -331,7 +331,7 @@
 "error.virtual.no_detection" = "虚拟端点未返回 iAP2 检测响应。";
 
 /* App Intents & Shortcuts */
-"intent.error.permission_denied" = "Reloc 未获得系统定位权限，请先打开 Reloc 并在系统设置中设为「始终」允许。";
+"intent.error.permission_denied" = "Field 未获得系统定位权限，请先打开 Field 并在系统设置中设为「始终」允许。";
 "intent.entity.favorite" = "收藏地点";
 "intent.param.favorite" = "收藏地点";
 "intent.param.auto_jump_settings" = "自动跳转系统定位页";
@@ -429,7 +429,7 @@
 
 /* 扩展快捷指令 */
 "intent.error.invalid_coordinate" = "坐标无效：纬度需在 -90~90，经度需在 -180~180 之间。";
-"intent.error.route_not_found" = "未找到对应的收藏路线，请先在 Reloc 中保存路线。";
+"intent.error.route_not_found" = "未找到对应的收藏路线，请先在 Field 中保存路线。";
 "intent.entity.route" = "收藏路线";
 "intent.param.route" = "收藏路线";
 "intent.param.show_refresh_guide" = "显示画中画刷新浮窗";
@@ -450,14 +450,14 @@
 /* Reloc Pro v2.0.0 Additions */
 "common.enabled" = "已启用";
 "common.disabled" = "已停用";
-"alert.lock_lost.title" = "Reloc Pro · 虚拟定位已回弹";
+"alert.lock_lost.title" = "Field · 虚拟定位已回弹";
 "alert.lock_lost.body" = "目标「%@」外设锁定丢失（%@）。";
 "nmea.quality.sps" = "标准定位 SPS (GGA=1)";
 "nmea.quality.dgps" = "差分定位 DGPS (GGA=2)";
 "rules.tier.pro" = "Pro（保留地图）";
 "rules.tier.pro.desc" = "拦截 gs-loc / gsp10-ssl / iphone-ld / cl? 离线基站库并开启全网接管，保留苹果地图正常使用。";
 "rules.tier.ultra" = "Ultra（极限全拦）";
-"rules.tier.ultra.desc" = "在 Pro 基础上追加拦截 gsp-ssl.ls.apple.com 与 ls.apple.com（需在 Reloc 内使用 OSM/Esri 底图）。";
+"rules.tier.ultra.desc" = "在 Pro 基础上追加拦截 gsp-ssl.ls.apple.com 与 ls.apple.com（需在 Field 内使用 OSM/Esri 底图）。";
 "radar.issue.cellular.title" = "检测到 %d 张实体/eSIM 基带在线（%@）";
 "radar.issue.cellular.detail" = "iOS 会通过底层基带直连读区号与基站 ID（不经过 Surge），跨城或跨国强烈建议开启飞行模式。";
 "radar.issue.wifi.title" = "Wi-Fi 扫描开启中";

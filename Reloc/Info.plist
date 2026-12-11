@@ -5,7 +5,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleDisplayName</key>
-	<string>Reloc Pro</string>
+	<string>Field</string>
 	<key>CFBundleDocumentTypes</key>
 	<array>
 		<dict>
@@ -41,7 +41,7 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>2.0.0</string>
+	<string>2.0.1</string>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>
@@ -49,13 +49,14 @@
 			<string>app.xavierlab.reloc</string>
 			<key>CFBundleURLSchemes</key>
 			<array>
+				<string>field</string>
 				<string>relocpro</string>
 				<string>reloc</string>
 			</array>
 		</dict>
 	</array>
 	<key>CFBundleVersion</key>
-	<string>9</string>
+	<string>10</string>
 	<key>LSApplicationQueriesSchemes</key>
 	<array>
 		<string>surge</string>
@@ -72,9 +73,9 @@
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Connects to local Surge HTTP API (127.0.0.1) to toggle anti-snapback rules and flush Apple location connections.</string>
 	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
-	<string>Used during location injection to keep Reloc active in the background and prevent system suspension from dropping the simulated location.</string>
+	<string>Used during location injection to keep Field active in the background and prevent system suspension from dropping the simulated location.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
-	<string>Used during location injection to keep Reloc running in the background and trigger system Location Services subscription.</string>
+	<string>Used during location injection to keep Field running in the background and trigger system Location Services subscription.</string>
 	<key>UIApplicationSupportsIndirectInputEvents</key>
 	<true/>
 	<key>UIBackgroundModes</key>

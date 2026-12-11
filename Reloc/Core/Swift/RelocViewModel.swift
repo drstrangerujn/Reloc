@@ -3460,7 +3460,7 @@ public final class RelocViewModel: ObservableObject {
             return
         }
         let scheme = url.scheme?.lowercased()
-        guard scheme == "reloc" || scheme == "relocpro" else { return }
+        guard scheme == "field" || scheme == "relocpro" || scheme == "reloc" else { return }
         let action = (url.host ?? "").lowercased()
         let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
         let queryItems = components?.queryItems ?? []
