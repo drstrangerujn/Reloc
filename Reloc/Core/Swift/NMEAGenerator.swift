@@ -67,7 +67,7 @@ public struct AccessoryIdentityProfile: Equatable, Sendable {
             model: "Loc1,1",
             manufacturer: "Field",
             serialNumber: serial,
-            firmwareVersion: "2.0.1",
+            firmwareVersion: "2.1.0",
             hardwareVersion: "1.0"
         )
     }

@@ -2,7 +2,6 @@ import Combine
 import CoreLocation
 import Foundation
 import MapKit
-import Network
 import SwiftUI
 import UIKit
 
@@ -317,9 +316,8 @@ public final class RelocViewModel: ObservableObject {
     private var session: AccessoryLocationSession?
     private var lastKnownRealLocation: TargetLocation?
     private var lastPersistedRealLocation: TargetLocation?
-    private let networkPathMonitor = NWPathMonitor()
-    private let networkPathQueue = DispatchQueue(label: "com.reloc.netpath", qos: .utility)
     private var lastNetworkSatisfied: Bool?
+    private var lastNetworkSurgeGuardUptime: TimeInterval = 0
     private var isAppInForeground = true
     private var pendingBackgroundSnapshot: SessionSnapshot?
     private var pendingBackgroundTrajectoryProgress: TrajectoryProgress?
@@ -471,32 +469,54 @@ public final class RelocViewModel: ObservableObject {
             self?.handleRefreshGuideClosed()
         }
 
-        // Detect offline / Airplane Mode transitions so unconfirmed distant sessions immediately
-        // boost NMEA acquisition and nudge CoreLocation without requiring manual retry.
-        networkPathMonitor.pathUpdateHandler = { [weak self] path in
-            let satisfied = (path.status == .satisfied)
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                let wasSatisfied = self.lastNetworkSatisfied
-                self.lastNetworkSatisfied = satisfied
-                if wasSatisfied == true && !satisfied,
-                   self.snapshot.isRunning,
-                   !self.isAccessoryLocationConfirmed,
-                   !self.isLocationRefreshGuideActive {
-                    self.appendEvent(ProtocolEvent(
-                        name: "network_offline_lock_boost",
-                        detail: "{\"event\":\"network_offline_lock_boost\"}"
-                    ))
-                    self.session?.triggerFastBurst(seconds: 15.0)
-                    if self.snapshot.activeSentences.isEmpty {
-                        self.keepAlive.refreshAfterLocationToggle()
-                    } else {
-                        self.keepAlive.nudgeLocationSubscription()
+        // Share EnvironmentConflictMonitor's single NWPathMonitor for offline lock boosts
+        // and automatic Surge re-arming/connection purging when network or Wi-Fi attaches.
+        lastNetworkSatisfied = !environmentMonitor.isNetworkOffline
+        environmentMonitor.onNetworkTransition = { [weak self] isOffline, usesWiFi in
+            guard let self else { return }
+            let satisfied = !isOffline
+            let wasSatisfied = self.lastNetworkSatisfied
+            self.lastNetworkSatisfied = satisfied
+            if wasSatisfied == true && !satisfied,
+               self.snapshot.isRunning,
+               !self.isAccessoryLocationConfirmed,
+               !self.isLocationRefreshGuideActive {
+                self.appendEvent(ProtocolEvent(
+                    name: "network_offline_lock_boost",
+                    detail: "{\"event\":\"network_offline_lock_boost\"}"
+                ))
+                self.session?.triggerFastBurst(seconds: 15.0)
+                if self.snapshot.activeSentences.isEmpty {
+                    self.keepAlive.refreshAfterLocationToggle()
+                } else {
+                    self.keepAlive.nudgeLocationSubscription()
+                }
+            } else if (!isOffline || usesWiFi),
+                      self.snapshot.isRunning,
+                      (self.isDistantFromRealLocation || self.isInspectedLocationDistant),
+                      self.surgeConfiguration.enabled,
+                      self.surgeClient.hasAPIKey {
+                let nowUptime = ProcessInfo.processInfo.systemUptime
+                if self.lastNetworkSurgeGuardUptime == 0 || (nowUptime - self.lastNetworkSurgeGuardUptime) >= 15.0 {
+                    self.lastNetworkSurgeGuardUptime = nowUptime
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        let report: SurgeActionReport
+                        if !self.surgeClient.isTargetModuleEnabled && self.surgeConfiguration.autoMode != .manual {
+                            report = await self.surgeClient.armForSession(isDistant: true)
+                        } else {
+                            report = await self.surgeClient.purgeLocationStateNow()
+                        }
+                        self.lastSurgeActionMessage = report.message
+                        self.appendEvent(ProtocolEvent(
+                            name: "surge_network_change_guard",
+                            detail: "{\"event\":\"surge_network_change_guard\",\"succeeded\":\(report.succeeded),\"killed\":\(report.killedCount),\"wifi\":\(usesWiFi)}",
+                            isError: report.attempted && !report.succeeded
+                        ))
                     }
                 }
             }
         }
-        networkPathMonitor.start(queue: networkPathQueue)
 
         self.keepAlive.onDiagnostic = { [weak self] event, details in
             guard let self else { return }
@@ -563,10 +583,6 @@ public final class RelocViewModel: ObservableObject {
             .store(in: &cancellables)
 
         reverseGeocode(wgsLocation: targetLocation)
-    }
-
-    deinit {
-        networkPathMonitor.cancel()
     }
 
     private func appendEvent(_ event: ProtocolEvent) {

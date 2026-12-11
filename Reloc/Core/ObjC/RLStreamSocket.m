@@ -211,7 +211,7 @@ static int RLPollFD(int fd, int wakeFD, const atomic_bool *closedFlag, short eve
             return nil;
         }
 
-        size_t need = MIN(length - _readBuffer.length, sizeof(scratch));
+        size_t need = sizeof(scratch);
 
         int fd = atomic_load(&_fd);
         if (fd < 0) {

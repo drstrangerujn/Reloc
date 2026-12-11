@@ -2,6 +2,7 @@
 #import <dlfcn.h>
 #import <errno.h>
 #import <objc/message.h>
+#import <poll.h>
 #import <stdatomic.h>
 #import <sys/socket.h>
 #import <time.h>
@@ -281,7 +282,14 @@ static BOOL HasSignature(id receiver, NSString *name, NSString *result, NSArray<
             }
             if (count < 0 && errno == EINTR) continue;
             if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-                if (RLVirtualMonotonicNow() < deadline) continue;
+                double rem = deadline - RLVirtualMonotonicNow();
+                if (rem > 0.0) {
+                    int remMs = (int)(rem * 1000.0);
+                    if (remMs < 1) remMs = 1;
+                    struct pollfd pfd = { .fd = fd, .events = POLLOUT, .revents = 0 };
+                    poll(&pfd, 1, remMs);
+                    continue;
+                }
             }
             failed = YES;
             break;

@@ -304,13 +304,32 @@ public final class SurgeControllerClient: ObservableObject {
     }
 
     public func killRequests(ids: [Int]) async -> Int {
-        var killed = 0
-        for id in ids {
-            if (try? await performJSONRequest(path: "/v1/requests/kill", method: "POST", jsonBody: ["id": id])) != nil {
+        guard !ids.isEmpty else { return 0 }
+        let requests = ids.compactMap { id in
+            try? makeRequest(path: "/v1/requests/kill", method: "POST", jsonBody: ["id": id])
+        }
+        guard !requests.isEmpty else { return 0 }
+        let urlSession = self.session
+        return await withTaskGroup(of: Bool.self) { group in
+            for req in requests {
+                group.addTask {
+                    do {
+                        let (_, response) = try await urlSession.data(for: req)
+                        if let http = response as? HTTPURLResponse {
+                            return (200...299).contains(http.statusCode)
+                        }
+                        return false
+                    } catch {
+                        return false
+                    }
+                }
+            }
+            var killed = 0
+            for await ok in group where ok {
                 killed += 1
             }
+            return killed
         }
-        return killed
     }
 
     // MARK: - Composite Lifecycle Actions

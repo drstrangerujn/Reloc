@@ -2,6 +2,7 @@ import Combine
 import CoreTelephony
 import Foundation
 import Network
+import UIKit
 
 public enum ConflictReadiness: String, Codable, Equatable, Sendable {
     case localSafe
@@ -104,22 +105,33 @@ public final class EnvironmentConflictMonitor: ObservableObject {
     @Published public private(set) var usesWiredEthernet: Bool = false
     @Published public private(set) var isNetworkOffline: Bool = false
 
+    public var onNetworkTransition: ((_ isOffline: Bool, _ usesWiFi: Bool) -> Void)?
+
     private let networkInfo = CTTelephonyNetworkInfo()
     private let pathMonitor = NWPathMonitor()
     private let monitorQueue = DispatchQueue(label: "app.xavierlab.reloc.radar.net", qos: .utility)
     private var radioObserver: NSObjectProtocol?
+    private var lifecycleObservers: [NSObjectProtocol] = []
     private var pollTimer: Timer?
+    private var isInForeground: Bool = true
 
     public init() {
+        self.isInForeground = UIApplication.shared.applicationState != .background
         refreshTelephonyState()
         startNetworkMonitoring()
         startRadioObservers()
+        if isInForeground {
+            startForegroundPollTimer()
+        }
     }
 
     deinit {
         pathMonitor.cancel()
         if let radioObserver {
             NotificationCenter.default.removeObserver(radioObserver)
+        }
+        for observer in lifecycleObservers {
+            NotificationCenter.default.removeObserver(observer)
         }
         pollTimer?.invalidate()
     }
@@ -136,11 +148,15 @@ public final class EnvironmentConflictMonitor: ObservableObject {
             let offline = (path.status != .satisfied)
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                let transitionChanged = (self.isNetworkOffline != offline) || (self.usesWiFi != wifi)
                 if self.usesWiFi != wifi { self.usesWiFi = wifi }
                 if self.usesCellularPath != cell { self.usesCellularPath = cell }
                 if self.usesWiredEthernet != wired { self.usesWiredEthernet = wired }
                 if self.isNetworkOffline != offline { self.isNetworkOffline = offline }
                 self.refreshTelephonyState()
+                if transitionChanged {
+                    self.onNetworkTransition?(offline, wifi)
+                }
             }
         }
         pathMonitor.start(queue: monitorQueue)
@@ -156,13 +172,47 @@ public final class EnvironmentConflictMonitor: ObservableObject {
                 self?.refreshTelephonyState()
             }
         }
-        let timer = Timer(timeInterval: 2.5, repeats: true) { [weak self] _ in
+        let fgObs = NotificationCenter.default.addObserver(
+            forName: UIApplication.willEnterForegroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isInForeground = true
+                self.refreshTelephonyState()
+                self.startForegroundPollTimer()
+            }
+        }
+        let bgObs = NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isInForeground = false
+                self.stopForegroundPollTimer()
+            }
+        }
+        lifecycleObservers = [fgObs, bgObs]
+    }
+
+    private func startForegroundPollTimer() {
+        stopForegroundPollTimer()
+        let timer = Timer(timeInterval: 10.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.refreshTelephonyState()
             }
         }
+        timer.tolerance = 3.0
         RunLoop.main.add(timer, forMode: .common)
         pollTimer = timer
+    }
+
+    private func stopForegroundPollTimer() {
+        pollTimer?.invalidate()
+        pollTimer = nil
     }
 
     private func refreshTelephonyState() {
